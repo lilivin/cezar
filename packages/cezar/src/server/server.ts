@@ -12473,6 +12473,8 @@ export function createAppParts(deps: ServerDeps) {
           for (const event of queued.splice(0)) {
             await stream.writeSSE({ event: 'signal', data: JSON.stringify(event) });
           }
+          // A signal queued while a write was awaited found no `wake`: flush it now, not at the next ping.
+          if (queued.length > 0) continue;
           await Promise.race([
             new Promise<void>((resolve) => { wake = resolve; }),
             stream.sleep(PHONE_SIGNAL_PING_MS).then(async () => { if (!stream.aborted) await stream.writeSSE({ event: 'ping', data: '' }); }),
