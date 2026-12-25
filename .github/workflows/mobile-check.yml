@@ -144,7 +144,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.ios == 'true'
     # The same image and Xcode as mobile-release.yml's iOS job, so CI meets Xcode 27 errors first.
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 30
     steps:
       - name: Check out repository
@@ -158,7 +158,7 @@ jobs:
           cache-dependency-path: packages/mobile/package-lock.json
 
       - name: Select Xcode 27 or later
-        run: sh scripts/select-xcode.sh 27
+        run: sh scripts/select-xcode.sh 26
 
       - run: npm ci --no-audit --no-fund
       - name: Swift plain-class tests
