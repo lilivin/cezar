@@ -11,7 +11,7 @@ import {
 import { realpath } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PROJECT_TAGS_MAX, PROJECT_TAG_MAX_LENGTH } from '@open-mercato/cezar-contract';
 import { RunStore } from '../runs/store.ts';
 import type { RunManager } from '../workflows/run.ts';
@@ -22,6 +22,8 @@ import {
   registerProject,
   type ProjectListEntry,
 } from '../workspace/projects.ts';
+import * as workspaceProjects from '../workspace/projects.ts';
+import type { WebhookCoordinator } from '../webhooks/coordinator.ts';
 import { ProjectContexts } from './project-context.ts';
 import { apiRequest } from './loopback-request.testkit.ts';
 import { loadWorkspaceConfig, mergeWriteWorkspaceConfig } from '../workspace/config.ts';
@@ -46,6 +48,7 @@ import {
 
 interface HealthBody {
   version: string;
+  runtimeId: string;
   repoRoot: string;
   repo: unknown;
   checks: unknown[];
@@ -58,6 +61,7 @@ interface HealthBody {
     singleProject: boolean;
     automations: boolean;
     tokenMetrics: boolean;
+    webhooks: boolean;
   };
   projects: { id: string; name: string }[];
   bootProject: string;
@@ -551,6 +555,40 @@ describe('workspace projects API', () => {
       expect(allowed.body.project.root).toBe(await realpath(inside));
     });
 
+    it('hosted mode: the private runtime lease token authorizes same-user CLI handoff only', async () => {
+      const checkoutRoot = join(home, 'checkouts');
+      mkdirSync(checkoutRoot, { recursive: true });
+      await mergeWriteWorkspaceConfig((config) => {
+        config.browseRoot = checkoutRoot;
+      });
+      process.env.CEZ_REMOTE = '1';
+      const token = '00000000-0000-4000-8000-000000000001';
+      const app = makeApp({ runtimeHandoffToken: token });
+      const wrong = await apiRequest(app, '/api/v1/projects', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-cezar-runtime-handoff': 'wrong' },
+        body: JSON.stringify({ root: otherRoot }),
+      });
+      expect(wrong.status).toBe(400);
+      const wrongSameLength = await apiRequest(app, '/api/v1/projects', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-cezar-runtime-handoff': '00000000-0000-4000-8000-000000000002',
+        },
+        body: JSON.stringify({ root: otherRoot }),
+      });
+      expect(wrongSameLength.status).toBe(400);
+
+      const trusted = await apiRequest(app, '/api/v1/projects', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-cezar-runtime-handoff': token },
+        body: JSON.stringify({ root: otherRoot }),
+      });
+      expect(trusted.status).toBe(200);
+      expect(((await trusted.json()) as RegisterProjectResponse).project.root).toBe(await realpath(otherRoot));
+    });
+
     it('hosted mode: an out-of-root path answers identically whether or not it exists', async () => {
       // The containment check runs BEFORE the stat, so a remote caller cannot
       // use the route as an existence oracle — probing `/etc/nginx` vs
@@ -685,6 +723,57 @@ describe('workspace projects API', () => {
       expect(seen).toEqual([{ event: 'project-removed', data: { id: other.id } }]);
     });
 
+    it.each(['write failure', 'lost registry race'] as const)(
+      'keeps webhook capture and the project context operational after %s', async failure => {
+        const other = await registerProject(otherRoot);
+        const contexts = new ProjectContexts({ listProjects });
+        const context = await contexts.context(other.id);
+        const remove = vi.fn().mockResolvedValue(undefined);
+        const webhooks = {
+          attach: vi.fn().mockResolvedValue(undefined), ready: vi.fn(), remove,
+        } as unknown as WebhookCoordinator;
+        const registryRemove = vi.spyOn(workspaceProjects, 'removeProject');
+        if (failure === 'write failure') registryRemove.mockRejectedValueOnce(new Error('read-only home'));
+        else registryRemove.mockResolvedValueOnce(false);
+        try {
+          const { status } = await del(other.id, { contexts, webhooks });
+          expect(status).toBe(failure === 'write failure' ? 500 : 404);
+          expect(remove).not.toHaveBeenCalled();
+          expect(contexts.peek(other.id)).toBe(context);
+          expect((await loadWorkspaceConfig()).projects.some(project => project.id === other.id)).toBe(true);
+          // The retained context can still accept ordinary work after the failed request.
+          const run = context.store.createRun({ title: 'still operational', workflow: 'quick-task', task: 'x', steps: [] });
+          expect(context.store.getRun(run.id)?.status).toBe('queued');
+        } finally {
+          registryRemove.mockRestore();
+          contexts.disposeAll();
+        }
+      },
+    );
+
+    it('pauses webhooks only after successful removal and returns the cleanup warning', async () => {
+      const other = await registerProject(otherRoot);
+      const contexts = new ProjectContexts({ listProjects });
+      const context = await contexts.context(other.id);
+      const remove = vi.fn(async (root: string) => {
+        expect(root).toBe(otherRoot);
+        expect((await loadWorkspaceConfig()).projects.some(project => project.id === other.id)).toBe(false);
+        // Capture is paused before its store and manager are disposed.
+        expect(contexts.peek(other.id)).toBe(context);
+        return 'Webhook cleanup could not be saved';
+      });
+      const webhooks = {
+        attach: vi.fn().mockResolvedValue(undefined), ready: vi.fn(), remove,
+      } as unknown as WebhookCoordinator;
+      try {
+        const { status, body } = await del(other.id, { contexts, webhooks });
+        expect(status).toBe(200);
+        expect(body).toEqual({ removed: true, id: other.id, warning: 'Webhook cleanup could not be saved' });
+        expect(remove).toHaveBeenCalledOnce();
+        expect(contexts.peek(other.id)).toBeUndefined();
+      } finally { contexts.disposeAll(); }
+    });
+
     it('409s while the project has running tasks, and removes nothing', async () => {
       const contexts = new ProjectContexts({ listProjects });
       const other = await registerProject(otherRoot);
@@ -709,14 +798,75 @@ describe('workspace projects API', () => {
       expect((await getProjects()).projects.map((p) => p.id)).toContain(other.id);
       expect(contexts.peek(other.id)).toBeDefined();
 
-      // Settle the run and the same call succeeds — the 409 is about live work, not about the
-      // project having history.
-      ctx!.store.updateRun(run.id, { status: 'done' });
+      // An idle park has no process to strand (spec 2026-11-04-idle-closed-attention-state § Revision).
+      ctx!.store.updateRun(run.id, { status: 'waiting' });
+      ctx!.store.updateRun(run.id, { status: 'waiting', idleClosedAt: new Date().toISOString() });
+      expect(ctx!.store.getRun(run.id)?.idleClosedAt).toBeDefined();
       const allowed = await del(other.id, { contexts });
       expect(allowed.status).toBe(200);
       // The store/manager handles are dropped with the entry (step 2.1's dispose).
       expect(contexts.peek(other.id)).toBeUndefined();
       contexts.disposeAll();
+    });
+
+    it.each(['project folder', 'task worktree'] as const)(
+      'removes a project whose %s was deleted under a waiting task, cancelling the stranded run', async (gone) => {
+        const contexts = new ProjectContexts({ listProjects });
+        const other = await registerProject(otherRoot);
+        const ctx = await contexts.context(other.id);
+        const worktreePath = join(otherRoot, '.ai/cezar/worktrees/stranded');
+        mkdirSync(worktreePath, { recursive: true });
+        const run = ctx.store.createRun({ title: 'stranded', workflow: 'quick-task', task: 'x', steps: [] });
+        ctx.store.updateRun(run.id, { status: 'waiting', worktreePath });
+        const cancel = vi.spyOn(ctx.manager, 'cancel');
+        rmSync(gone === 'project folder' ? otherRoot : worktreePath, { recursive: true, force: true });
+        try {
+          const { status, body } = await del(other.id, { contexts });
+          expect(status).toBe(200);
+          expect(body).toEqual({ removed: true, id: other.id });
+          expect(cancel).toHaveBeenCalledWith(run.id);
+          expect(contexts.peek(other.id)).toBeUndefined();
+        } finally {
+          contexts.disposeAll();
+          mkdirSync(otherRoot, { recursive: true });
+        }
+      },
+    );
+
+    it('still 409s a waiting task whose worktree exists', async () => {
+      const contexts = new ProjectContexts({ listProjects });
+      const other = await registerProject(otherRoot);
+      const ctx = await contexts.context(other.id);
+      const worktreePath = join(otherRoot, '.ai/cezar/worktrees/live');
+      mkdirSync(worktreePath, { recursive: true });
+      const run = ctx.store.createRun({ title: 'live', workflow: 'quick-task', task: 'x', steps: [] });
+      ctx.store.updateRun(run.id, { status: 'waiting', worktreePath });
+      const refused = await del(other.id, { contexts });
+      expect(refused.status).toBe(409);
+      expect(refused.body.runningTasks).toBe(1);
+      contexts.disposeAll();
+    });
+
+    // A reclaimed worktree comes back at dequeue (retention.ts), so a queued Continue is not stranded.
+    it.each([
+      ['a queued Continue', { status: 'queued' as const }],
+      ['a reclaimed worktree', { status: 'waiting' as const, worktreeReclaimedAt: new Date().toISOString() }],
+    ])('still 409s %s whose worktree is missing', async (_label, patch) => {
+      const contexts = new ProjectContexts({ listProjects });
+      const other = await registerProject(otherRoot);
+      const ctx = await contexts.context(other.id);
+      const worktreePath = join(otherRoot, '.ai/cezar/worktrees/reclaimed');
+      const run = ctx.store.createRun({ title: 'reclaimed', workflow: 'quick-task', task: 'x', steps: [] });
+      ctx.store.updateRun(run.id, { ...patch, worktreePath });
+      const cancel = vi.spyOn(ctx.manager, 'cancel');
+      try {
+        const refused = await del(other.id, { contexts });
+        expect(refused.status).toBe(409);
+        expect(refused.body.runningTasks).toBe(1);
+        expect(cancel).not.toHaveBeenCalled();
+      } finally {
+        contexts.disposeAll();
+      }
     });
 
     it('404s an unknown id and a malformed one, without touching the registry', async () => {
@@ -909,14 +1059,16 @@ describe('workspace projects API', () => {
       expect(body.bootProject).toBe(boot.id);
     });
 
-    it('keeps the pre-workspace shape byte-identical and adds only projects + bootProject', async () => {
+    it('keeps the protected shape and includes workspace + runtime identity additions', async () => {
       const boot = await registerProject(repoRoot);
       const other = await registerProject(otherRoot);
       const body = await getHealth();
       // The exact key set: every pre-existing field (BACKWARD_COMPATIBILITY.md
       // §2 — the bookmarklet contract) plus the two new additive fields, and
       // nothing else. `latestVersion` is absent while no update is known.
-      expect(Object.keys(body).sort()).toEqual(
+      // `disk` is additive too (9cdcedc3, BACKWARD_COMPATIBILITY.md §2) and absent only where
+      // statfs cannot answer. `build` (item-c8c69a) is absent without a web build or dist stamp.
+      expect(Object.keys(body).filter((key) => key !== 'disk' && key !== 'build').sort()).toEqual(
         [
           'bootProject',
           'capabilities',
@@ -926,11 +1078,13 @@ describe('workspace projects API', () => {
           'projects',
           'repo',
           'repoRoot',
+          'runtimeId',
           'version',
         ].sort(),
       );
       // Pre-existing field values, unchanged by the workspace additions.
       expect(body.version).toBe('0.0.0-test');
+      expect(body.runtimeId).toMatch(/^[0-9a-f-]{36}$/);
       expect(body.repoRoot).toBe(repoRoot);
       expect(body.repo).toBeNull(); // tmp dir — not a git repo
       expect(Array.isArray(body.checks)).toBe(true);
@@ -940,11 +1094,17 @@ describe('workspace projects API', () => {
         localHandoff: true,
         terminal: true,
         designMode: true,
+        designPicker: 'mirror',
         followups: false,
+        projectWorkspace: true,
+        phonePairing: true,
         singleProject: false,
         automations: true,
+        managers: true,
+        managerSystemNotifications: expect.any(Boolean),
         dispatch: true,
         tokenMetrics: true,
+      webhooks: false,
         tokenUsageMetrics: true,
         costMetrics: true,
       });

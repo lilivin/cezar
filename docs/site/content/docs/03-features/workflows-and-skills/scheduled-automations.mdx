@@ -1,0 +1,28 @@
+---
+title: "Tasks on a recurring schedule"
+description: "Run a task at set times on chosen days, several times a day, monthly, or every few minutes or hours, with cron one step away."
+related:
+  links:
+    - architecture/workflows
+    - features/git-and-github/automation-prepare-scripts
+sources:
+  - label: "Implementation"
+    path: packages/web/src/components/schedule-editor.tsx
+    line: 305
+---
+The schedule sets when a normal Cezar task starts. The editor shows the schedule as a sentence and lists the next runs above the controls, so you can check it before saving. The same editor sets the schedule of a manager job and of a routine.
+
+## Where to find it
+
+Automations → New automation → On a schedule
+
+## How to use it
+
+1. Choose **Daily**, **Monthly**, or **Every…**. A new schedule starts at 09:00 with all seven days selected. In **Daily**, use the day chips or the **weekdays** and **weekend** shortcuts to choose when it runs.
+2. Add one or more times. **Monthly** also offers a day grid, **Last day**, and a month picker. **Every…** runs every 5 minutes to 12 hours, with optional days and a time window.
+3. Open **Cron & time zone** to edit the same schedule as standard five-field cron, pin a time zone, or choose **Run once instead** for an automation. Cron edits update the Builder and vice versa.
+4. Enter the task, choose its agent, and enable the automation.
+
+From the CLI, `cez automation add --cron "0 9 * * 1-5" --cron "30 17 * * 1-5" --tz Europe/Warsaw …` creates the same schedule, and `cez automation cron "0 18 L * *"` previews an expression's next runs without creating anything.
+
+> **Good to know**: The server must be running. Without a pinned zone, times follow the server's clock. A schedule that runs more often than every 5 minutes, or never, is refused. When the clocks change, a time that does not exist runs once, shifted, and a repeated hour runs once.
