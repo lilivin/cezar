@@ -2,6 +2,8 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { phoneLatestResponseSchema, phoneSignalEventSchema } from '@open-mercato/cezar-contract';
+import { basename } from 'node:path';
 import { RunStore } from '../runs/store.ts';
 import { createApp } from '../server/server.ts';
 import type { RunManager } from '../workflows/run.ts';
@@ -208,13 +210,18 @@ describe('/workspace/phone/signals (spec R5, stage 1)', () => {
       while (!text.includes(needle)) text += decoder.decode((await reader.read()).value);
     };
     await readUntil('event: ready');
-    const opened = relay as unknown as { signalStreams: Map<string, Set<(managerId: string | undefined) => void>> };
+    const opened = relay as unknown as { signalStreams: Map<string, Set<(managerId: string | undefined, subject?: { projectId: string; runId: string }) => void>> };
     const streams = opened.signalStreams.get(DEVICE);
     expect(streams?.size).toBe(1);
     for (const send of streams!) send('manager-1');
     await readUntil('event: signal');
     await readUntil('}');
     expect(text).toContain('data: {"managerId":"manager-1"}');
+    // A task's signal names its subject and no manager (spec 2026-12-25-phone-reply-from-notification).
+    for (const send of streams!) send(undefined, { projectId: 'p1', runId: 'r1' });
+    await readUntil('"runId":"r1"}}');
+    const data = [...text.matchAll(/data: (\{.*\})/g)].at(-1)?.[1];
+    expect(phoneSignalEventSchema.strict().parse(JSON.parse(data!))).toEqual({ subject: { projectId: 'p1', runId: 'r1' } });
     aborter.abort();
     await reader.cancel().catch(() => undefined);
     await vi.waitFor(() => expect(opened.signalStreams.has(DEVICE)).toBe(false));
@@ -264,5 +271,90 @@ describe('/workspace/phone/signals (spec R5, stage 1)', () => {
       const list = await (await local('/api/v1/workspace/phones')).json() as { phones: Array<{ deviceId: string; prefs: unknown }> };
       expect(list.phones.find((phone) => phone.deviceId === DEVICE)?.prefs).toEqual({ ...PREFS, push: ['message'] });
     });
+  });
+});
+
+describe('/workspace/phone/latest (spec 2026-12-25-phone-reply-from-notification § 2)', () => {
+  const saved = new Map<string, string | undefined>();
+  let home: string;
+  let repoRoot: string;
+  let relayDir: string;
+  let store: RunStore;
+  let relay: RelayService;
+
+  beforeEach(() => {
+    for (const key of SAVED) saved.set(key, process.env[key]);
+    for (const key of SAVED) delete process.env[key];
+    home = mkdtempSync(join(realpathSync(tmpdir()), 'cez-latest-home-'));
+    repoRoot = mkdtempSync(join(realpathSync(tmpdir()), 'cez-latest-repo-'));
+    relayDir = join(home, 'relay');
+    mkdirSync(relayDir, { recursive: true });
+    process.env.CEZ_HOME = home;
+    process.env.CEZ_RELAY_URL = ORIGIN;
+    writeFileSync(join(relayDir, 'devices.json'), JSON.stringify({
+      devices: [
+        { deviceId: DEVICE, label: 'Phone', platform: 'ios', relayKey: KEY43, noiseKey: KEY43, addedAt: '', grants: [] },
+        // This phone pushes no reviews: it is never told about one.
+        { deviceId: OTHER, label: 'Phone', platform: 'ios', relayKey: KEY43, noiseKey: KEY43, addedAt: '', grants: [], prefs: { push: ['question'], icon: ['question'], understands: ['attention'] } },
+      ],
+    }));
+    mkdirSync(join(repoRoot, '.ai/cezar'), { recursive: true });
+    store = RunStore.open(join(repoRoot, '.ai/cezar'));
+    relay = new RelayService({ directory: relayDir, env: process.env, identity: { load: async () => identity, ensure: async () => identity } as unknown as RelayIdentityStore });
+  });
+
+  afterEach(() => {
+    relay.dispose();
+    store.flush();
+    for (const dir of [home, repoRoot]) rmSync(dir, { recursive: true, force: true });
+    for (const key of SAVED) {
+      const value = saved.get(key);
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+
+  const makeApp = () => createApp({ repoRoot, store, manager: {} as RunManager, version: '0.0.0-test', relay });
+  const latest = (app: ReturnType<typeof makeApp>, deviceId = DEVICE): Promise<Response> =>
+    Promise.resolve(runInRelayScope({ deviceId }, () => app.request('/api/v1/workspace/phone/latest')));
+
+  it('refuses outside a relay scope, for a device with no row, and under CEZ_PUSH=0', async () => {
+    const app = makeApp();
+    expect((await app.request('/api/v1/workspace/phone/latest', { headers: { host: '127.0.0.1' } })).status).toBe(403);
+    expect((await latest(app, 'ZZZZZZZZZZZZZZZZZZZZZZ')).status).toBe(404);
+    process.env.CEZ_PUSH = '0';
+    expect((await latest(app)).status).toBe(409);
+  });
+
+  it('lists a top-level run that settled for review, with its workspace, title and summary, until it moves on', async () => {
+    const app = makeApp();
+    expect(await (await latest(app)).json()).toEqual({ items: [] });
+    const run = store.createRun({ title: 'Ten intro loops', workflow: 'quick-task', task: 'Render ten intro loops', steps: [] });
+    store.updateRun(run.id, { status: 'running' });
+    store.appendEvent(run.id, { type: 'text', text: '## Done\nRendered **10 loops**, waiting for review.\nCEZ:DONE' });
+    store.updateRun(run.id, { status: 'review' });
+    let body: { items: Array<Record<string, unknown>> } = { items: [] };
+    await vi.waitFor(async () => {
+      body = phoneLatestResponseSchema.parse(await (await latest(app)).json());
+      expect(body.items).toHaveLength(1);
+    });
+    expect(body.items[0]).toMatchObject({
+      kind: 'review', runId: run.id, workspace: basename(repoRoot), title: 'Ten intro loops',
+      summary: 'Done Rendered 10 loops, waiting for review.',
+    });
+    expect(body.items[0]!.id).toBe(`${run.id}:review:${body.items[0]!.at}`);
+    expect(await (await latest(app, OTHER)).json()).toEqual({ items: [] });
+    // Answered from the desktop: the item drops out.
+    store.updateRun(run.id, { status: 'running' });
+    expect(await (await latest(app)).json()).toEqual({ items: [] });
+  });
+
+  it('raises nothing for a dispatched child', async () => {
+    const app = makeApp();
+    const run = store.createRun({ title: 'child', workflow: 'quick-task', task: 'child', steps: [] });
+    store.updateRun(run.id, { dispatch: { parentRunId: 'parent', rootRunId: 'parent' } as unknown as Parameters<RunStore['updateRun']>[1]['dispatch'] });
+    store.updateRun(run.id, { status: 'review' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(await (await latest(app)).json()).toEqual({ items: [] });
   });
 });

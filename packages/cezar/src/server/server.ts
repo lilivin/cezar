@@ -261,7 +261,7 @@ import {
 } from '@open-mercato/cezar-contract';
 import { dispatchInputSchema, dispatchReportSchema, taskNotifyInputSchema } from '@open-mercato/cezar-contract';
 import { childrenOf, dispatchCredentialRefusal } from '../dispatch/engine.ts';
-import { phoneDeviceParamSchema, phonePairingParamSchema, renamePhoneInputSchema, setComputerNameInputSchema, setPhonePushGrantInputSchema, setRelayAccountInputSchema, setRelayAddressInputSchema, setRelayKeepAwakeInputSchema, testRelayAddressInputSchema, type PhonePairingEvent, type PhonePushState, type PhoneSignalEvent, type RelayAccountError } from '@open-mercato/cezar-contract';
+import { phoneDeviceParamSchema, phonePairingParamSchema, renamePhoneInputSchema, setComputerNameInputSchema, setPhonePushGrantInputSchema, setRelayAccountInputSchema, setRelayAddressInputSchema, setRelayKeepAwakeInputSchema, testRelayAddressInputSchema, type PhonePairingEvent, type PhoneLatestResponse, type PhonePushState, type PhoneSignalEvent, type RelayAccountError } from '@open-mercato/cezar-contract';
 import { detectEnvironment, invalidateGithubProbe } from '../core/backend-detect.ts';
 import { LatestVersions } from '../core/agent-cli-versions.ts';
 import { resolveCursorAgentBin } from '../core/cursor-bin.ts';
@@ -549,6 +549,8 @@ import { readUiState, uiStatePath } from '../ui-state.ts';
 import { agentHomePaths, cezarHomeDir, expandTilde, isAbsolutePath, workspaceConfigPath } from '../paths.ts';
 import { renameWithRetry } from '../fs-rename.ts';
 import { narrowForRelay, inRelayScope, outsideRelayScope, relayApprovalCurrent, relayDeviceId } from '../relay/scope.ts';
+import { phoneLatestItems } from '../push/phone-latest.ts';
+import { watchTaskSignals } from '../push/task-signals.ts';
 import { PairingStartError, RelayAccountActionError, RelayAddressError, RelayService, pushBlocked } from '../relay/service.ts';
 import { agentAccountsEnabled, isLocalOrigin, isLoopbackHostHeader, normalizeHostname, resolveCapabilities } from './capabilities.ts';
 import { pickerScript } from './preview/picker-script.ts';
@@ -10902,6 +10904,22 @@ export function createAppParts(deps: ServerDeps) {
     if (built) watchGoalRuns(built.id, built.store);
   }
   deps.onDispose?.(contexts.onContextBuilt((ctx) => watchGoalRuns(ctx.id, ctx.store)));
+  // A top-level task settling for review, failing or waiting on the user signals the phones (spec
+  // 2026-12-25-phone-reply-from-notification § 1). Attached per store, so a boot replay raises nothing.
+  const taskSignalStores = new Set<RunStore>();
+  const watchPhoneTaskSignals = (projectId: () => string | Promise<string>, store: RunStore) => {
+    if (taskSignalStores.has(store)) return;
+    taskSignalStores.add(store);
+    // Subscribed whether or not anyone disposes: `onDispose?.(watch())` would skip the call itself.
+    const stop = watchTaskSignals({ projectId, store, signal: (signal) => phonePairing.signalTask(signal) });
+    deps.onDispose?.(stop);
+  };
+  watchPhoneTaskSignals(() => resolveBootProject(), bootContext.store);
+  for (const id of contexts.ids()) {
+    const built = contexts.peek(id);
+    if (built) watchPhoneTaskSignals(() => built.id, built.store);
+  }
+  deps.onDispose?.(contexts.onContextBuilt((ctx) => watchPhoneTaskSignals(() => ctx.id, ctx.store)));
   const attentionSkips = deps.attentionSkips ?? createAttentionSkipStore();
   // The goal summaries read skips synchronously: load them once at boot, every list refreshes them.
   void attentionSkips.list().catch(() => {});
@@ -12441,10 +12459,10 @@ export function createAppParts(deps: ServerDeps) {
       const deviceId = relayDeviceId();
       if (!deviceId) return c.json(PHONE_PUSH_REFUSED, 403);
       if (pushBlocked()) return c.json(PUSH_OFF, 409);
-      const queued: Array<string | undefined> = [];
+      const queued: PhoneSignalEvent[] = [];
       let wake: (() => void) | undefined;
-      const unsubscribe = phonePairing.openSignalStream(deviceId, (managerId) => {
-        queued.push(managerId);
+      const unsubscribe = phonePairing.openSignalStream(deviceId, (managerId, subject) => {
+        queued.push({ ...(managerId ? { managerId } : {}), ...(subject ? { subject: { projectId: subject.projectId, runId: subject.runId } } : {}) });
         wake?.();
       });
       if (!unsubscribe) return c.json(PHONE_NOT_FOUND, 404);
@@ -12452,8 +12470,7 @@ export function createAppParts(deps: ServerDeps) {
         stream.onAbort(() => { unsubscribe(); wake?.(); });
         await stream.writeSSE({ event: 'ready', data: '{}' });
         while (!stream.aborted) {
-          for (const managerId of queued.splice(0)) {
-            const event: PhoneSignalEvent = managerId ? { managerId } : {};
+          for (const event of queued.splice(0)) {
             await stream.writeSSE({ event: 'signal', data: JSON.stringify(event) });
           }
           await Promise.race([
@@ -12464,6 +12481,25 @@ export function createAppParts(deps: ServerDeps) {
         }
         unsubscribe();
       });
+    })
+    // What the phone was signalled about in the last hour, so its notification extension can name the
+    // task (spec 2026-12-25-phone-reply-from-notification § 2).
+    .get('/workspace/phone/latest', async (c) => {
+      const deviceId = relayDeviceId();
+      if (!deviceId) return c.json(PHONE_PUSH_REFUSED, 403);
+      const signals = phonePairing.phoneLatest(deviceId);
+      if (signals === 'off') return c.json(PUSH_OFF, 409);
+      if (!signals) return c.json(PHONE_NOT_FOUND, 404);
+      const sources = signals.length > 0 ? await workspaceProjectSources() : [];
+      const projects = new Map(sources.map((source) => [source.id, source] as const));
+      const items = phoneLatestItems(signals, (projectId) => {
+        const source = projects.get(projectId);
+        const store = source ? builtContext(projectId)?.store : undefined;
+        if (!source || !store) return undefined;
+        return { workspace: source.name, dataDir: source.dataDir, run: (runId) => store.getRun(runId) };
+      });
+      const response: PhoneLatestResponse = { items };
+      return c.json(response);
     })
     .delete('/workspace/phone/push', (c) => {
       const deviceId = relayDeviceId();

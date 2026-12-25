@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import type { z } from 'zod';
 import type {
   phoneOkResponseSchema,
+  phoneLatestResponseSchema,
   phonePushStateSchema,
   setPhonePushGrantInputSchema,
   phonePairingCodeResponseSchema,
@@ -33,6 +34,7 @@ describe('src/contract/phones.ts matches the phones routes exactly', () => {
   type One = Pairing[':id'];
   type Ok = z.infer<typeof phoneOkResponseSchema>;
   type Push = typeof client.api.v1.workspace.phone.push;
+  type Latest = typeof client.api.v1.workspace.phone.latest;
 
   type _Checks = [
     Assert<Mutual<z.infer<typeof phonesResponseSchema>, InferResponseType<Phones['$get'], 200>>>,
@@ -51,6 +53,7 @@ describe('src/contract/phones.ts matches the phones routes exactly', () => {
     Assert<Mutual<z.infer<typeof phonePushStateSchema>, InferResponseType<Push['$put'], 200>>>,
     Assert<Mutual<z.input<typeof setPhonePushGrantInputSchema>, InferRequestType<Push['$put']>['json']>>,
     Assert<Mutual<Ok, InferResponseType<Push['$delete'], 200>>>,
+    Assert<Mutual<z.infer<typeof phoneLatestResponseSchema>, InferResponseType<Latest['$get'], 200>>>,
     Assert<Mutual<z.infer<typeof relayAccountResponseSchema>, InferResponseType<Phones['account']['$get'], 200>>>,
     Assert<Mutual<z.infer<typeof relayAccountResponseSchema>, InferResponseType<Phones['account']['$post'], 200>>>,
     Assert<Mutual<z.input<typeof setRelayAccountInputSchema>, InferRequestType<Phones['account']['$post']>['json']>>,

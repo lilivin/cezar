@@ -79,11 +79,11 @@ Those limits bind the phone's requests, not what a task does. A task runs as you
 
 ## Notifications
 
-On Android, the app can notify you while it is closed or the phone is asleep. Turn **Notifications** on for this computer on the app's Devices list; the app also offers it once, right after the first pairing. From then on cezar sends one signal when a manager has an approval or a question for you, says something important, or a task starts waiting on you. Each manager's own notify setting still applies.
+On Android, the app can notify you while it is closed or the phone is asleep. Turn **Notifications** on for this computer on the app's Devices list; the app also offers it once, right after the first pairing. From then on cezar sends one signal when a manager has an approval or a question for you, says something important, or a task starts waiting on you, and when one of your tasks (not a sub-task it dispatched) is ready for review, fails or asks you something. Each manager's own notify setting still applies, and so does the phone's own choice of which kinds notify.
 
 It arrives one of two ways, never both. In the half minute after you switch away from the app, while it is still connected, the phone raises the notification itself. Once the app is closed or the phone is asleep, it comes through the relay and Google's Firebase Cloud Messaging, in an app build that includes Firebase.
 
-The notification always reads "Cezar needs you". It carries no prompt, title, project or path: only an opaque id for the computer and a count. Tapping it opens the app on the manager that needs you, loaded over the phone's encrypted connection. Nothing is sent while the app is open on the phone, and at most one notification goes out a minute.
+The push itself always carries no prompt, title, project or path: only an opaque id for the computer and a count. An app that supports it then asks cezar, over the phone's encrypted connection, which project and task the push was about and a one-line summary, so only the phone ever sees that text. Tapping it opens the app on the manager that needs you, loaded over the phone's encrypted connection. Nothing is sent while the app is open on the phone, and at most one notification goes out a minute.
 
 **Settings → Connect a phone** marks a phone that has notifications on. Turning the switch off in the app, forgetting the computer, or **Remove** here stops them.
 

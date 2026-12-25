@@ -27,6 +27,7 @@ function setup(over: {
   const sent: Sent[] = [];
   const dropped: string[] = [];
   const delivered: Array<[string, string | undefined]> = [];
+  const subjects: unknown[] = [];
   const devices: PushGrantRow[] = over.devices ?? [{ deviceId: 'phone-a', push: { grant: GRANT, grantId: GRANT_ID, expiresAt: NOW / 1000 + 86_400 }, prefs: COUNTING, ...(over.told !== undefined ? { countTold: over.told } : {}) }];
   const told: Array<[string, number]> = [];
   const sink = new RelayPushSink({
@@ -35,9 +36,10 @@ function setup(over: {
     seed: async () => SEED,
     devices: () => devices,
     live: (id) => (over.live ?? []).includes(id),
-    deliver: (id, managerId) => {
+    deliver: (id, managerId, subject) => {
       if (!(over.streams ?? []).includes(id)) return false;
       delivered.push([id, managerId]);
+      subjects.push(subject);
       return true;
     },
     hasStreams: () => (over.streams ?? []).length > 0,
@@ -57,7 +59,7 @@ function setup(over: {
     await vi.advanceTimersByTimeAsync(ms);
     await sink.idle();
   };
-  return { sink, sent, dropped, delivered, advance, told };
+  return { sink, sent, dropped, delivered, subjects, advance, told };
 }
 
 describe('RelayPushSink', () => {
@@ -75,6 +77,28 @@ describe('RelayPushSink', () => {
     expect(body.id).toMatch(/^[A-Za-z0-9_-]{22}$/);
     expect(sent[0]!.body).not.toContain('manager-with-a-secret-name');
     expect(sent[0]!.url).toBe(`${ORIGIN}/v1/push`);
+  });
+
+  it('keeps the relay request at six fields for a task signal: its subject never leaves the machine (spec 2026-12-25)', async () => {
+    vi.useFakeTimers();
+    const { sink, sent, advance } = setup();
+    sink.signal(undefined, 'review', { projectId: 'secret-project', runId: 'run-with-a-secret-id' });
+    await advance(PUSH_DEBOUNCE_MS);
+    expect(sent).toHaveLength(1);
+    expect(Object.keys(JSON.parse(sent[0]!.body) as object).sort()).toEqual(['count', 'grant', 'id', 'kind', 'ts', 'v']);
+    expect(sent[0]!.body).not.toContain('secret-project');
+    expect(sent[0]!.body).not.toContain('run-with-a-secret-id');
+  });
+
+  it('hands a live phone’s stream the task subject, and no manager', async () => {
+    vi.useFakeTimers();
+    const { sink, sent, delivered, subjects, advance } = setup({ live: ['phone-a'], streams: ['phone-a'] });
+    sink.signal(undefined, 'failed', { projectId: 'p', runId: 'r' });
+    await advance(PUSH_DEBOUNCE_MS);
+    expect(sent).toHaveLength(0);
+    expect(delivered).toEqual([['phone-a', undefined]]);
+    expect(subjects).toEqual([{ projectId: 'p', runId: 'r' }]);
+    expect(sink.latestManager()).toBeUndefined();
   });
 
   it('signs the exact bytes with the cezar key, § 3.1', async () => {
