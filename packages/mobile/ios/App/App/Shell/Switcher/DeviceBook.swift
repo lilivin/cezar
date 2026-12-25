@@ -2,7 +2,7 @@ import Foundation
 
 /// What the phone last knew of each saved computer: its name, its relay id, its counts and when it was
 /// last online. Shared with the Notification Service Extension, which names a push from it and sums
-/// the badge. Never leaves the phone (switcher spec "Push"). Also compiled into the extension: Foundation only.
+/// the badge. Never leaves the phone (switcher spec "Push"). Also compiled into the extension, with `RelayFields`: Foundation only.
 struct DeviceBook: Codable, Equatable {
     struct Entry: Codable, Equatable {
         var name: String
@@ -13,6 +13,9 @@ struct DeviceBook: Codable, Equatable {
         var failed: Int?
         /// Epoch ms of the last answer that read online.
         var seenAt: Int64?
+        /// What pairing pinned, port left out: the extension opens its own link with it (spec
+        /// 2026-12-25-phone-reply-from-notification § 3). Nothing secret: the device key stays in the keychain.
+        var relay: RelayFields?
 
         var need: Int? {
             guard waiting != nil || failed != nil else { return nil }
@@ -35,6 +38,13 @@ struct DeviceBook: Codable, Equatable {
     /// one by its id, which is the cezar id too.
     static func toRemove(_ delivered: [(id: String, cezarId: String?)], settled: Set<String>) -> [String] {
         delivered.filter { settled.contains($0.cezarId ?? $0.id) }.map(\.id)
+    }
+
+    /// The saved relay computer whose pushes carry this `s`, with what its link needs.
+    func peer(cezarId: String?) -> (id: String, relay: RelayFields)? {
+        guard let cezarId, !cezarId.isEmpty else { return nil }
+        for (id, entry) in entries { if let relay = entry.relay, relay.cezarId == cezarId, entry.cezarId == cezarId { return (id, relay) } }
+        return nil
     }
 
     func entry(cezarId: String?) -> Entry? {

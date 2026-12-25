@@ -16,20 +16,22 @@ enum PushTap {
     /// cezar's answer to `GET /workspace/phone/push` inside the session the open just made, or nil.
     typealias ManagerLookup = (ServerRecord) async -> String?
 
-    /// What a tap asked for. `managerId` is nil, or valid.
+    /// What a tap asked for. `managerId` is nil, or valid. `path` is a reply notification's task page
+    /// (`PhoneLatest.taskPath`), or nil.
     struct Tap: Equatable {
         let cezarId: String
         let managerId: String?
+        var path: String? = nil
     }
 
     private static let lock = NSLock()
     private static var pending: Tap?
 
     /// A tap's `s` and `m`, kept for the connect page's next launch. Anything malformed is dropped.
-    static func offer(_ cezarId: String?, _ managerId: String? = nil) {
+    static func offer(_ cezarId: String?, _ managerId: String? = nil, path: String? = nil) {
         guard let cezarId, validCezarId(cezarId) else { return }
         lock.lock()
-        pending = Tap(cezarId: cezarId, managerId: validManagerId(managerId) ? managerId : nil)
+        pending = Tap(cezarId: cezarId, managerId: validManagerId(managerId) ? managerId : nil, path: path.flatMap(taskPath))
         lock.unlock()
     }
 
@@ -57,6 +59,10 @@ enum PushTap {
     static func open(_ connector: Connector, _ tap: Tap, lookup: ManagerLookup) async -> ShellConnector.Outcome? {
         guard let server = serverFor(tap.cezarId, connector.list()) else { return nil }
         let outcome = await connector.open(server.id, cookies: nil)
+        // A reply notification names its task: that page, whatever the start route.
+        if let path = tap.path.flatMap(taskPath), outcome.screen == ShellConnector.open, let url = outcome.url, let origin = origin(url) {
+            return ShellConnector.withUrl(outcome, origin + path)
+        }
         guard outcome.screen == ShellConnector.open, let url = outcome.url, let prefix = managerStart(url) else { return outcome }
         let managerId: String?
         if validManagerId(tap.managerId) {
@@ -86,6 +92,24 @@ enum PushTap {
     /// `[A-Za-z0-9_-]`, the base64url alphabet.
     static func isIdByte(_ byte: UInt8) -> Bool {
         (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A) || (byte >= 0x30 && byte <= 0x39) || byte == 0x2D || byte == 0x5F
+    }
+
+    /// Only `/p/<project>/tasks/<run>` with plain ids.
+    static func taskPath(_ path: String) -> String? {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 5, parts[0].isEmpty, parts[1] == "p", parts[3] == "tasks" else { return nil }
+        return PhoneLatest.taskPath(projectId: String(parts[2]), runId: String(parts[4]))
+    }
+
+    /// What stands before the path of a start: nothing for a relay server's path, else the URL's origin.
+    private static func origin(_ url: String) -> String? {
+        if url.hasPrefix("/") { return "" }
+        guard let parsed = URLComponents(string: url), let scheme = parsed.scheme, let host = parsed.host, !host.isEmpty else { return nil }
+        var origin = URLComponents()
+        origin.scheme = scheme
+        origin.host = host
+        origin.port = parsed.port
+        return origin.string
     }
 
     /// The iOS outcome's url is the whole URL: what stands before a bare `/manager` start, or nil for any other start.

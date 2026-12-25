@@ -11,6 +11,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
         KeychainReset.afterReinstall()
+        // The extension opens its own relay link: keys and relay fields go where it can read them. Never a re-pair.
+        ShellServices.shareWithExtension()
         let updated = AppUpdate.changed(build: ShellServices.versionWords)
         // Before the prewarm and any server view: a start after an update fetches the cockpit anew.
         if updated {
@@ -23,8 +25,10 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             if updated { await WebsiteData.clearHttpCaches() }
         }
         // Before returning, so a tap that cold-launched the app is delivered (APNs and Stage 1 alike).
+        UNUserNotificationCenter.current().setNotificationCategories(ReplyCategory.all())
+        let reply = ReplyHandler(delivery: ShellServices.replies) { AppLock.shared.holdsReply() }
         let receiver = PushReceiver(servers: { ShellServices.connector.list() }, enabled: { ShellServices.push.enabled($0) },
-                                    repost: { ShellServices.notifier.post(cezarId: $0, count: $1) }) {
+                                    repost: { ShellServices.notifier.post(cezarId: $0, count: $1) }, reply: reply) {
             DispatchQueue.main.async { Self.shell()?.reopenForTap() }
         }
         self.receiver = receiver

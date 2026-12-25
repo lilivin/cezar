@@ -41,6 +41,11 @@ final class AppLock {
         policy.promptNeeded(enabled: active())
     }
 
+    /// Whether a notification's Reply must wait for an unlock rather than send. Main thread.
+    func holdsReply() -> Bool {
+        policy.holdsReply(enabled: active(), now: Self.now())
+    }
+
     /// Call from the scene setup. A cold start is locked until the first unlock, so the shield goes up now.
     func install(on window: UIWindow) {
         self.window = window

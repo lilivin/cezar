@@ -102,8 +102,9 @@ Both show the same fixed notification, `Cezar` / `Cezar needs you`, on one chann
 server so a second one replaces the first. The relay's carries only `s` (the cezarId) and the count; the
 local one may also carry the manager its signal named, as a local-only extra. A tap opens that
 server through the normal launch, so the app lock still applies, then loads `/manager/<id>`: the id
-from the local notification, or else from cezar, asked inside the session. Nothing is ever approved
-from a notification.
+from the local notification, or else from cezar, asked inside the session. Approvals, merges and
+review publishing never happen from a notification. On iOS a notification can send one thing: a
+reply that continues a task ([below](#reply-from-a-notification-ios)).
 
 | Part | Where |
 | --- | --- |
@@ -169,7 +170,8 @@ can be read side by side.
 
 Where it differs from Android:
 
-- **Keys** are Keychain items, this device only, while unlocked, never synced. Keychain items outlive
+- **Keys** are Keychain items, this device only, never synced. They are readable while the phone is
+  unlocked, or after its first unlock once shared with the extension ([below](#reply-from-a-notification-ios)). Keychain items outlive
   an uninstall, so the first launch of an install deletes any an old one left.
 - **Each server has its own `WKWebsiteDataStore`** (iOS 17). Forget deletes the whole store, which is
   how it ends a cached Basic answer; a store still in use is deleted at the next launch.
@@ -182,6 +184,44 @@ Where it differs from Android:
   needs an APNs key at the relay for the bundle ID `com.openmercato.cezar.mobile`. The app reads `s`
   at the top level of the payload, beside `aps`, so the relay must send it there.
 - No debug pairing route yet: pair with the camera, or type the code.
+
+### Reply from a notification (iOS)
+
+Spec `.ai/specs/2026-12-25-phone-reply-from-notification.md`. The relay push still carries only `s`.
+The Notification Service Extension names the computer as before, then opens **one** relay link of its
+own to that cezar and reads `GET /api/v1/workspace/phone/latest` within 20 s. With at least one item it
+shows `<workspace> · <title>`, the summary and "(+N more)", with **Reply** and **Open** (category
+`cezar.reply`). Several things keep today's naming: no items, no link, an error, a replaced socket
+(4409) and the extension running out of time. The link closes before the notification is handed back,
+and there is no web view (the limit is about 24 MB).
+
+- **Reply** (`UNTextInputNotificationAction`, `.authenticationRequired`, no `.foreground`) takes typed
+  text, or dictation on an Apple Watch with no watch app. The app sends it in a background task through
+  `RelayConnections` to `POST /api/v1/p/<p>/runs/<r>/messages`. On `409 session closed` it sends the same
+  text and the same `idempotencyKey` (the notification's request id) to `/continue`. Success replaces the
+  notification with a quiet "Sent". If there is no link in 20 s, cezar answers another error, or iOS ends
+  the task, the text is kept as a draft for that run and a "not sent" notice appears. A 404 says the task
+  no longer exists. With the app lock on and past its window, the reply is held as a draft and not sent.
+- **Open**, a tap on the notification or on a notice, opens that server at `/p/<p>/tasks/<r>` behind the
+  app lock. Opening that server puts any draft into the task's composer (the cockpit's own
+  `cez-chat-draft:task:…` key), and only when the composer is empty.
+- **Shared keychain.** The extension reads the relay device keys and each relay server's fields
+  (origin, cezar id and key, device id, kept in the device book) from the keychain group it shares with
+  the app. Those keys are readable **after first unlock** (this device only, never synced), because the
+  extension runs while the phone is locked. Each launch moves keys an older build saved in the app's own
+  group; it copies first and deletes after, so nothing needs a re-pair. `NotificationService/shared-sources`
+  lists the App files the extension compiles. `npm run xcode:sync` adds them to its target,
+  `npm run check` fails when one is missing, and `typecheck:ios` typechecks the extension with them.
+
+| Part | Where |
+| --- | --- |
+| `latest` to content, ids, task path | `Shell/Reply/PhoneLatest.swift` |
+| One link per job, the fetch | `Shell/Reply/ReplyLink.swift` (`OwnedReplyLink` in the extension, `ConnectionsReplyLink` in the app) |
+| Messages, then `/continue` | `Shell/Reply/ReplySender.swift` |
+| Drafts and their restore script | `Shell/Reply/ReplyDrafts.swift` |
+| Lock, draft and send decisions | `Shell/Reply/ReplyDelivery.swift`, `LockPolicy.holdsReply` |
+| Category, background task, notices | `Shell/Reply/ReplyCategory.swift`, `Push/ReplyHandler.swift`, `Push/PushReceiver.swift` |
+| The extension | `NotificationService/NotificationService.swift` |
 
 ## Icons and splash
 

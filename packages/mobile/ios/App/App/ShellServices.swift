@@ -36,7 +36,8 @@ enum ShellServices {
     /// Your cezars' "Copy startup log".
     static let startupLog = StartupLog(file: directory.appendingPathComponent("startup.log"), clock: nowMs)
 
-    static let deviceKeys: DeviceKeyStore = KeychainDeviceKeyStore()
+    static let keychainKeys = KeychainDeviceKeyStore()
+    static let deviceKeys: DeviceKeyStore = keychainKeys
     static let transport: SocketTransport = URLSessionTransport()
     static let relay = RelayConnections(transport: transport, keys: deviceKeys, userAgent: userAgent,
                                         bundles: directory.appendingPathComponent("bundles", isDirectory: true))
@@ -63,6 +64,19 @@ enum ShellServices {
     static let devices = DeviceBookStore(storage: KeychainDeviceBookStorage())
 
     static let notifier = PushNotifier(servers: { connector.list() }, book: devices)
+
+    /// Replies from a notification, and the drafts of those that did not go (spec 2026-12-25-phone-reply-from-notification).
+    static let replyDrafts = ReplyDrafts(directory: directory)
+    static let replies = ReplyDelivery(drafts: replyDrafts, sender: ReplySender(userAgent: userAgent), servers: { connector.list() },
+                                       link: { ConnectionsReplyLink(relay: relay, server: $0) })
+
+    /// At launch: device keys move into the keychain group the extension shares, and the book takes each
+    /// relay server's fields, so the extension can open a link for a push. Idempotent; a locked phone waits for the next launch.
+    static func shareWithExtension() {
+        let servers = connector.list()
+        keychainKeys.migrate(servers.filter { $0.relay != nil }.map(\.id))
+        devices.update { $0.sync(servers) }
+    }
 
     /// The switcher's probes over the saved list, warming the links a switch takes; the sheet's and the page's.
     static func deviceProbes(_ connector: ShellConnector, onChange: @escaping (String, DeviceSwitch.Reading) -> Void) -> DeviceProbes {
@@ -92,6 +106,7 @@ enum ShellServices {
         try deviceKeys.put(id, keys)
         _ = connector.saveRelayServer(id: id, label: state.label ?? "Computer",
                                       fields: RelayFields(origin: origin.origin, cezarId: cezarId, cezarKey: cezarKey, deviceId: keys.deviceId(), port: 0))
+        devices.update { $0.sync(connector.list()) }
         lastPaired.value = id
     }
 

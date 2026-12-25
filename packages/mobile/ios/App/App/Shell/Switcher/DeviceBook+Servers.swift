@@ -1,13 +1,15 @@
 import Foundation
 
 extension DeviceBook {
-    /// Follows the saved list: names and relay ids as they are now, a forgotten computer's counts gone.
+    /// Follows the saved list: names, relay ids and relay fields as they are now, a forgotten computer's counts gone.
     mutating func sync(_ servers: [ServerRecord]) {
         var next: [String: Entry] = [:]
         for server in servers {
             var entry = entries[server.id] ?? Entry(name: server.label)
             entry.name = server.label
             entry.cezarId = server.relay?.cezarId
+            // The port is this phone's listener, not the link's: leaving it out keeps a rebind from rewriting the book.
+            entry.relay = server.relay?.withPort(0)
             next[server.id] = entry
         }
         entries = next
