@@ -24,6 +24,7 @@ watch/phone dictation ─▶ app (background) ─▶ relay session ─▶ /runs/
 | May task text reach the phone's notification? | **Yes.** It travels only inside the end-to-end encrypted relay session, so the relay and Apple never see it. |
 | May a notification act on a task? | **Yes**, a reply that continues the task. This lifts "nothing is ever approved from a notification" (`packages/mobile/README.md`) for replies only: approvals, merges and review publishing stay in the app. |
 | Distribution | The owner's own devices only: development or TestFlight signing. Not a store feature yet. |
+| Relay device keys on a locked phone | **Accepted**: the shared keys become `AfterFirstUnlockThisDeviceOnly` (were `WhenUnlocked`), so the NSE can fetch while the phone is locked. Still this device only, never synced. |
 
 ## Why the extension fetches instead of the push carrying text
 
