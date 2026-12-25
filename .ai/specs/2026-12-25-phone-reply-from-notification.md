@@ -11,70 +11,102 @@ line of what happened**. The user taps **Reply**, dictates on the watch or types
 the task continues. They never open the cockpit.
 
 ```
-cezar ──sealed summary──▶ relay ──APNs──▶ NSE decrypts ──▶ "Animations · Ten intro loops"
-                                                            "Rendered 10 loops, waiting for review."
-                                                            [Reply] [Open]
-watch/phone dictation ──▶ app (background) ──relay session──▶ /runs/:id/messages or /continue ──▶ task continues
+task settles ─▶ cezar signal ─▶ relay push (unchanged: "Cezar needs you", s) ─▶ APNs
+   NSE wakes ─▶ opens its own relay session to cezar `s` ─▶ GET /workspace/phone/latest
+             ─▶ "Animations · Ten intro loops" / "Rendered 10 loops, waiting for review."  [Reply] [Open]
+watch/phone dictation ─▶ app (background) ─▶ relay session ─▶ /runs/:id/messages or /continue ─▶ task continues
 ```
 
 ## Owner decisions (2026-12-25)
 
 | Question | Decision |
 | --- | --- |
-| May task text ride in a push? | **Yes**, sealed end to end to the phone, so the relay and Apple carry only ciphertext. |
+| May task text reach the phone's notification? | **Yes.** It travels only inside the end-to-end encrypted relay session, so the relay and Apple never see it. |
 | May a notification act on a task? | **Yes**, a reply that continues the task. This lifts "nothing is ever approved from a notification" (`packages/mobile/README.md`) for replies only: approvals, merges and review publishing stay in the app. |
-| Distribution | The owner's own devices only: TestFlight/development signing. Not a store feature yet. |
+| Distribution | The owner's own devices only: development or TestFlight signing. Not a store feature yet. |
+
+## Why the extension fetches instead of the push carrying text
+
+The relay (`open-mercato/rome`) is not ours to change, and § 7 forwards nothing but `s` and the count.
+So the APNs payload stays exactly as it is, and the Notification Service Extension (NSE), which already
+runs on every push (`mutable-content: 1`), opens a relay session itself and reads the text from cezar,
+in its ~30 s budget. Nothing in `RELAY_PROTOCOL.md` changes. A later option, should rome ever take an
+opaque `sealed` field (HPKE to a phone-held key), would skip the fetch. It is not needed now.
+
+Consequence: the relay's collapse id is still `cezarId`, so a second push replaces the first on screen.
+`latest` therefore returns a short list, and the notification names the newest and adds "+N more".
 
 ## What changes
 
-### 1. Sealed content (cezar)
+### 1. cezar: a push for every settled task
 
-- A push signal gains an optional subject `{ projectId, runId }` for the kinds `task`, `review`,
-  `failed` and `question`. `RelayService.signalPush` and the sink's `signal` carry it, and the manager
-  path keeps sending none.
-- At send time cezar builds the plaintext, at most 1,024 bytes of UTF-8 JSON:
-  `{ "v": 1, "k": kind, "p": projectId, "r": runId, "w": workspace name, "t": task title ≤ 80, "s": summary ≤ 240 }`.
-  The summary is the run's final agent message with markdown, code fences and `CEZ:*` markers stripped,
-  cut at a sentence boundary. No model call in Stage 1.
-- It is sealed with **HPKE base mode** (RFC 9180: DHKEM(X25519, HKDF-SHA256), HKDF-SHA256,
-  ChaCha20-Poly1305, `info` = `"cezar-push-v1" ‖ cezarId`) to the phone's **seal key**. That suite is
-  CryptoKit's `HPKE.Ciphersuite.Curve25519_SHA256_ChachaPoly` (iOS 17+). On Node, build it from
-  `node:crypto` (`diffieHellman`, `hkdf`, `chacha20-poly1305`), tested against RFC 9180 § A.2 vectors.
-  The result goes into `sealed` as `enc ‖ ciphertext`, base64url.
-- The seal key is a separate X25519 key the phone generates for this purpose, never the Noise static
-  key (`noiseKey`), so one key never serves two protocols. The phone sends it on
-  `PUT /api/v1/workspace/phone/push/prefs` as `sealKey` (b64u43), with `"sealed"` added to
-  `understands`. It is stored on the device row in `devices.json`. Every new field is optional, and the
-  contract schema in `packages/contract` comes first.
-- A phone that does not declare `sealed` gets today's push, unchanged.
+Today a push is raised only by a manager (`managers/engine.ts`: an important message, or a newly
+waiting task it watches). A plain task that finishes sends nothing. Add one source:
 
-### 2. Relay (`open-mercato/rome`, separate task)
+- When a **top-level** run (not a dispatched child) enters `review`, `failed` or `waiting` (a turn
+  ended asking the user, `CEZ:ASK`, or a waiting park), cezar raises a phone signal with kind `review`,
+  `failed` or `question`, plus a **subject** `{ projectId, runId }`. `done` and `cancelled` raise
+  nothing: the user ended those themselves. Hook it where a run's status is persisted, so it fires once
+  per transition, never on a restart replay.
+- The signal path gets an optional subject end to end: `RelayService.signalPush(managerId | undefined,
+  kind, subject?)`, the sink's `signal`, and the Stage 1 in-session stream, where `PhoneSignalEvent`
+  gains an optional `subject`. The manager path keeps sending a manager id and no subject.
+- The phone's prefs already gate pushes by kind (spec 2026-11-20). A kind the phone switched off
+  raises no push. The existing debounce and the 1-minute floor stay, because `latest` lists every
+  item, so nothing is lost.
 
-- `POST /v1/push` with `kind: "attention"` accepts an optional `sealed` (base64url, ≤ 2,048 chars).
-  The relay forwards it verbatim, never parses it, and adds it to its key allowlist.
-- **APNs**: top-level `"e": "<sealed>"` beside `s`. When `e` is present, omit `apns-collapse-id`, so two
-  tasks are two notifications. Grouping comes from `thread-id` = `cezarId`, set by the relay.
-- **FCM**: `data.e`. Android is out of scope for Stage 1, but the field costs nothing.
-- An older relay answers 400. cezar then re-sends that one push without `sealed` and stops sealing
-  until it restarts, the same fallback `count` uses.
-- `RELAY_PROTOCOL.md` § 7 gets the field. What it exposes is size and timing, not content.
+### 2. cezar: `GET /api/v1/workspace/phone/latest`
+
+It belongs to the `phonePushRoutes` family, chained beside `/workspace/phone/signals`. It is
+reachable only inside a relay session for the proven device (`relayDeviceId()`, 403 otherwise), 409
+under `CEZ_PUSH=0` and 404 for an unknown device.
+
+Contract (`packages/contract/src/phones.ts`, zod first, type inferred):
+
+```ts
+phoneLatestItemSchema = z.object({
+  id: z.string(),                 // stable per signal: `${runId}:${status}:${transition time}`
+  kind: z.enum(['review', 'failed', 'question']),
+  projectId: z.string(),
+  runId: z.string(),
+  workspace: z.string(),          // the project's display name
+  title: z.string().max(80),      // run title, else the task's first line
+  summary: z.string().max(240),   // see below; '' when there is nothing
+  at: z.string(),                 // ISO time of the transition
+})
+phoneLatestResponseSchema = z.object({ items: z.array(phoneLatestItemSchema).max(5) })
+```
+
+- `items` holds the signals raised for this device in the last hour, newest first, at most 5, and
+  only for runs that still exist and are still in that state. An item answered from the desktop drops
+  out.
+- The list is in memory (a per-device ring buffer): a cezar restart empties it, and the NSE then
+  falls back to today's naming.
+- **Summary**: the run's last agent message with code fences, markdown markup and `CEZ:*` marker lines
+  stripped, whitespace collapsed, and cut at the last sentence end before 240 characters. For
+  `question`, the open ask's question text when the run has one. No model call.
+- List it in BACKWARD_COMPATIBILITY.md §2. Contract parity tests cover both directions.
 
 ### 3. iPhone app (`packages/mobile/ios`)
 
-- **Seal key**: generated on the first notifications switch-on, kept in a Keychain access group
-  shared with the Notification Service Extension (an app-group entitlement on both targets), this
-  device only, never synced.
-- **NSE** (`NotificationService.swift`): when `e` is present it opens the seal. Then:
-  - title becomes `<workspace> · <task title>`, body becomes the summary;
-  - `categoryIdentifier` becomes `cezar.reply` when `r` is present;
-  - `p`, `r` and `s` go into `userInfo`.
+- **Shared keys**: the device key and the paired-server records the relay link needs move to a Keychain
+  access group shared by the app and the NSE (`keychain-access-groups` on both targets, this device only,
+  never synced). On first launch, migrate the existing items into the group, and never re-pair.
+- **NSE** (`NotificationService.swift`): after today's naming, it compiles in the relay client classes
+  (`Shell/Relay/`, added to the NSE target), opens a link to `s` and reads
+  `GET /api/v1/workspace/phone/latest`, with a 20 s budget of its own. With at least one item:
+  - title becomes `<workspace> · <title>`, body becomes the summary, plus " (+N more)" when there are
+    several;
+  - `categoryIdentifier` becomes `cezar.reply`, and `threadIdentifier` becomes `s`;
+  - `p`, `r`, `id` and `s` go into `userInfo`.
 
-  Any failure (no key, bad seal, out of time) falls back to today's naming. The NSE never touches the
-  network.
+  No items, no link, an error or `serviceExtensionTimeWillExpire` all deliver today's naming. Memory:
+  the NSE limit is about 24 MB, so it opens one link and no webview, and closes the link before
+  calling the handler.
 - **Category** `cezar.reply`, registered at launch:
   - `Reply`: a `UNTextInputNotificationAction` with `.authenticationRequired` and without
     `.foreground`. A locked iPhone asks for Face ID first; an unlocked watch on the wrist counts.
-  - `Open`: `.foreground`. It opens that server at `/p/<projectId>/runs/<runId>`.
+  - `Open`: `.foreground`. It opens that server at `/p/<projectId>/tasks/<runId>`.
   - The watch shows both actions with no watch app, and Reply on the watch is dictation.
 - **Delivery**: `userNotificationCenter(_:didReceive:)` gets the text and starts a background task.
   It opens the relay link to `s` through `RelayConnections` and sends
@@ -113,13 +145,16 @@ as "Task no longer exists".
 | The 1-minute push floor (`PUSH_MIN_INTERVAL_MS`) folds two finishes into one push | The push names the newest run and adds "+N more", and Reply targets only the named run. |
 | A misheard dictation continues a task | Watch dictation already shows the transcript before Send. The message is ordinary task input, so it is visible in the task and can be corrected. |
 | Background time | iOS gives ~30 s. The link opens within it on Wi-Fi or LTE, and failure keeps a draft. |
-| Push payload limit (4 KB) | 1,024 B of plaintext seals to under 1,500 base64url chars. |
+| NSE time and memory (~30 s, ~24 MB) | A 20 s fetch budget and one link, falling back to today's naming. Measure on the device. |
+| The app and its NSE both opening a link for one device | A new phone socket for a `deviceId` closes the old one with 4409 (§ 3). In practice they rarely overlap: cezar sends a relay push only to a phone with **no** live session (Stage 1 covers a live one). The NSE treats 4409 as "stop", and the app's existing reconnect handles a link the NSE replaced. |
 
 ## Tests
 
-- cezar: HPKE vectors (RFC 9180 § A.2), a seal round trip, the `pushBody` key set with and without
-  `sealed`, the 400 fallback, and the subject carried for each kind.
-- iOS: the Swift unit tests (`npm run test:swift`) cover opening a seal against the same vectors,
-  NSE fallback on a bad seal, the category for each kind, and draft keep and restore.
-- Contract parity for `sealKey` and `understands: "sealed"`.
+- cezar: a settled top-level run raises exactly one signal with its subject, while a child, `done` or a
+  replay raises none; `latest` filters, orders and caps; the summary is stripped; 403/404/409; and the
+  `pushBody` key set is unchanged (the relay request does not grow).
+- iOS: the Swift unit tests (`npm run test:swift`) cover mapping `latest` to content (one item and
+  several), fallback on an error or an empty list, the category, the reply routing (409 then
+  `/continue`), and draft keep and restore. `npm run typecheck:ios` covers the NSE target.
+- Contract parity for `latest` and the `subject` on `PhoneSignalEvent`.
 - Manual, on the owner's devices: a task settles, the watch buzzes, dictate a reply, the task resumes.
