@@ -104,6 +104,10 @@ final class ServerViewController: UIViewController, WKNavigationDelegate, WKUIDe
         configuration.websiteDataStore = WebsiteData.store(for: storeId)
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
         configuration.applicationNameForUserAgent = "Mobile/15E148 " + ShellServices.userAgent
+        // A reply from a notification that did not go: back in its task's composer (spec 2026-12-25-phone-reply-from-notification).
+        if let cezarId = relayServer?.relay?.cezarId, let restore = ReplyDrafts.restoreScript(ShellServices.replyDrafts.take(cezarId: cezarId)) {
+            configuration.userContentController.addUserScript(WKUserScript(source: restore, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
         webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
         webView.uiDelegate = self

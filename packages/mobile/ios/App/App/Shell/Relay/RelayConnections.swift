@@ -92,13 +92,8 @@ final class RelayConnections: ShellConnector.RelayPort {
     }
 
     private func makeLink(_ id: String, _ relay: RelayFields) -> RelayLink? {
-        guard let deviceKeys = keys.get(id), let pinned = Bytes.fromBase64url(relay.cezarKey, length: 32) else { return nil }
-        return RelayLink(transport: transport, target: RelayLink.Target(socketOrigin: Self.socketOrigin(relay.origin), cezarId: relay.cezarId,
-                                                                        deviceId: relay.deviceId, cezarStatic: pinned, keys: deviceKeys))
-    }
-
-    private static func socketOrigin(_ origin: String) -> String {
-        origin.hasPrefix("https") ? "wss" + origin.dropFirst(5) : "ws" + origin.dropFirst(4)
+        guard let deviceKeys = keys.get(id), let target = RelayLink.Target.of(relay, keys: deviceKeys) else { return nil }
+        return RelayLink(transport: transport, target: target)
     }
 
     /// Opens the listener for the server on screen, on its saved port when that is free. Blocks briefly to bind.

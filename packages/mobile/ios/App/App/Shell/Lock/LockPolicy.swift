@@ -16,6 +16,17 @@ final class LockPolicy {
         enabled && !passedFlag
     }
 
+    /// A notification's Reply, answered with the app in the background: true when the next return
+    /// would ask for the credential, so the reply is held as a draft instead of sent (spec
+    /// 2026-12-25-phone-reply-from-notification § 3, App lock). A cold start has not passed yet.
+    func holdsReply(enabled: Bool, now: Int64) -> Bool {
+        guard enabled else { return false }
+        if !passedFlag { return true }
+        if leftAt == LockPolicy.notAway { return false }
+        let away = now - leftAt
+        return away < 0 || away >= LockPolicy.timeoutMs
+    }
+
     /// At most one automatic prompt per return: a cancel falls back to the Unlock button, not a loop.
     func autoPrompt(enabled: Bool) -> Bool {
         promptNeeded(enabled: enabled) && !prompting && !offered

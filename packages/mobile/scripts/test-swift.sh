@@ -17,6 +17,8 @@ for dir in test/swift/*/; do
   for pattern in $(grep -v '^#' "$dir/sources"); do
     for file in $pattern; do
       [ -f "$file" ] || continue
+      # macOS AppleDouble files on a non-Apple disk (exFAT): never sources.
+      case "$(basename "$file")" in ._*) continue ;; esac
       if grep -qE '^import (UIKit|Capacitor)' "$file"; then continue; fi
       files="$files $file"
     done

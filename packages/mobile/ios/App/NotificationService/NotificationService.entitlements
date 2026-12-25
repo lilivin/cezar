@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- The app's device book (names, counts), shared through a keychain group: no App Group to register. -->
+<!-- The app's device book (names, counts, relay fields) and relay device keys, shared through a keychain
+     group: no App Group to register (spec 2026-12-25-phone-reply-from-notification). -->
 <plist version="1.0">
 <dict>
 	<key>keychain-access-groups</key>

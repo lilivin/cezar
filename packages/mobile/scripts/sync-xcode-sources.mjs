@@ -1,5 +1,6 @@
 // Adds every Swift file under ios/App/App to the App target, one group per directory, with ids
-// derived from the path so a rerun changes nothing. `--check` only reports what is missing: a file
+// derived from the path so a rerun changes nothing, and the files NotificationService/shared-sources names to
+// the extension target. `--check` only reports what is missing: a file
 // left out of project.pbxproj compiles in every check here and is simply absent from the Xcode build.
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -11,6 +12,9 @@ const appDir = join(root, 'ios/App/App');
 const projectFile = join(root, 'ios/App/App.xcodeproj/project.pbxproj');
 const APP_GROUP = '504EC3061FED79650016851F';
 const SOURCES_PHASE = '504EC3001FED79650016851F';
+// The Notification Service Extension's own Sources phase, and the App files it also compiles (one per line).
+const NSE_SOURCES_PHASE = '187AF0CC518407100A1974BD';
+const nseList = join(root, 'ios/App/NotificationService/shared-sources');
 
 // Old-style plist strings need quotes beyond this set: `ShellConnector+Push.swift` broke the parse.
 const quoted = (name) => (/^[A-Za-z0-9_./-]+$/.test(name) ? name : `"${name}"`);
@@ -20,7 +24,8 @@ function swiftFiles(dir) {
   return readdirSync(dir).sort().flatMap((name) => {
     const path = join(dir, name);
     if (statSync(path).isDirectory()) return swiftFiles(path);
-    return name.endsWith('.swift') ? [relative(appDir, path)] : [];
+    // `._*`: macOS AppleDouble files a non-Apple disk (exFAT) keeps beside each file, never sources.
+    return name.endsWith('.swift') && !name.startsWith('._') ? [relative(appDir, path)] : [];
   });
 }
 
@@ -67,12 +72,36 @@ const referenced = new Set([...state.text.matchAll(/path = "?([^;"]+\.swift)"?;/
 // A name already in the project counts as present: the hand-made group layout predates this script.
 const missing = swiftFiles(appDir).filter((path) => !referenced.has(path.split('/').pop()));
 
+function phaseBody(text, phaseId) {
+  const phase = text.search(new RegExp(`\\n\\t\\t${phaseId} /\\* Sources \\*/ = \\{`));
+  if (phase < 0) throw new Error(`sources phase ${phaseId} not found`);
+  const open = text.indexOf('files = (', phase);
+  return { open, close: text.indexOf(');', open) };
+}
+
+/** The file reference id of an App file, by its name: the App target already holds every one. */
+function fileRefId(text, name) {
+  const match = text.match(new RegExp(`\\t\\t([0-9A-F]{24}) /\\* ${name.replace(/[.+]/g, '\\$&')} \\*/ = \\{isa = PBXFileReference;`));
+  return match ? match[1] : null;
+}
+
+const nseFiles = readFileSync(nseList, 'utf8').split('\n').map((line) => line.trim()).filter((line) => line && !line.startsWith('#'));
+const nseMissing = (text) => {
+  const { open, close } = phaseBody(text, NSE_SOURCES_PHASE);
+  const body = text.slice(open, close);
+  return nseFiles.filter((path) => !body.includes(`/* ${path.split('/').pop()} in Sources */`));
+};
+
 if (process.argv.includes('--check')) {
-  if (missing.length) {
-    console.error(`not in project.pbxproj (run npm run xcode:sync):\n  ${missing.join('\n  ')}`);
+  const absent = nseFiles.filter((path) => !swiftFiles(appDir).includes(path));
+  const nse = nseMissing(state.text);
+  if (missing.length || absent.length || nse.length) {
+    if (missing.length) console.error(`not in project.pbxproj (run npm run xcode:sync):\n  ${missing.join('\n  ')}`);
+    if (absent.length) console.error(`NotificationService/shared-sources names files that do not exist:\n  ${absent.join('\n  ')}`);
+    if (nse.length) console.error(`not in the NotificationService target (run npm run xcode:sync):\n  ${nse.join('\n  ')}`);
     process.exit(1);
   }
-  console.log('every iOS Swift file is in the App target');
+  console.log('every iOS Swift file is in the App target, and the extension has its shared sources');
   process.exit(0);
 }
 
@@ -89,5 +118,16 @@ for (const path of missing) {
   const close = state.text.indexOf(');', state.text.indexOf('files = (', phase));
   state.text = `${state.text.slice(0, close)}\t${buildId} /* ${name} in Sources */,\n\t\t\t${state.text.slice(close)}`;
 }
+const nseAdd = nseMissing(state.text);
+for (const path of nseAdd) {
+  const name = path.split('/').pop();
+  const fileId = fileRefId(state.text, name);
+  if (!fileId) throw new Error(`no file reference for ${path}`);
+  const buildId = id('nse-build', path);
+  state.text = state.text.replace('/* End PBXBuildFile section */',
+    `\t\t${buildId} /* ${name} in Sources */ = {isa = PBXBuildFile; fileRef = ${fileId} /* ${name} */; };\n/* End PBXBuildFile section */`);
+  const { close } = phaseBody(state.text, NSE_SOURCES_PHASE);
+  state.text = `${state.text.slice(0, close)}\t${buildId} /* ${name} in Sources */,\n\t\t\t${state.text.slice(close)}`;
+}
 writeFileSync(projectFile, state.text);
-console.log(missing.length ? `added ${missing.length} files` : 'nothing to add');
+console.log(missing.length || nseAdd.length ? `added ${missing.length} files, ${nseAdd.length} to the extension` : 'nothing to add');

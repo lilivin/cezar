@@ -9,7 +9,7 @@ final class TunnelHttp: @unchecked Sendable {
         let body: String
     }
 
-    private static let TIMEOUT_MS: Int64 = 10000
+    static let TIMEOUT_MS: Int64 = 10000
     private static let MAX_BODY = 256 * 1024
 
     private let sessions: () -> TunnelSession?
@@ -19,7 +19,8 @@ final class TunnelHttp: @unchecked Sendable {
     }
 
     /// Blocks. `body` may be nil. A body goes with its `content-length`, which the dispatcher checks (§ 13.1).
-    func send(method: String, path: String, headers: [String: String], body: [UInt8]?) throws -> Answer {
+    /// `timeoutMs` caps the wait for the answer: the notification paths keep a budget of their own.
+    func send(method: String, path: String, headers: [String: String], body: [UInt8]?, timeoutMs: Int64 = TunnelHttp.TIMEOUT_MS) throws -> Answer {
         guard let session = sessions() else { throw RelayIOError("no session") }
         var forwarded = headers.map { TunnelFrame.Header(name: $0.key.lowercased(), value: $0.value) }
         if let body { forwarded.append(TunnelFrame.Header(name: "content-length", value: String(body.count))) }
@@ -27,11 +28,11 @@ final class TunnelHttp: @unchecked Sendable {
         defer { stream.cancel(TunnelFrame.RESET_CANCELLED) }
         if let body, !body.isEmpty { try stream.write(body) }
         try stream.finishRequest()
-        return try Self.read(stream)
+        return try Self.read(stream, timeoutMs: timeoutMs)
     }
 
-    private static func read(_ stream: TunnelStream) throws -> Answer {
-        let deadline = relayNowMs() + TIMEOUT_MS
+    private static func read(_ stream: TunnelStream, timeoutMs: Int64) throws -> Answer {
+        let deadline = relayNowMs() + min(timeoutMs, TIMEOUT_MS)
         var headers: [String: [String]] = [:]
         var body: [UInt8] = []
         var status = 0

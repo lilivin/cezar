@@ -14,8 +14,10 @@ enum PushPayload {
     static func cezarId(_ userInfo: [AnyHashable: Any]) -> String? { userInfo[PushTap.extra] as? String }
 
     /// A tap on either kind: kept for the connect page's next launch, behind the lock (spec R5).
+    /// A reply notification's `p` and `r` land on that task (spec 2026-12-25-phone-reply-from-notification).
     static func offerTap(_ userInfo: [AnyHashable: Any]) {
-        PushTap.offer(cezarId(userInfo), userInfo[PushTap.extraManager] as? String)
+        let path = PhoneLatest.taskPath(projectId: userInfo[PhoneLatest.keyProject] as? String, runId: userInfo[PhoneLatest.keyRun] as? String)
+        PushTap.offer(cezarId(userInfo), userInfo[PushTap.extraManager] as? String, path: path)
     }
 
     /// Whether to show a notification for this server now: one still saved, not over its own page, and

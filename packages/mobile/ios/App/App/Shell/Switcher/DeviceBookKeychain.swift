@@ -12,9 +12,7 @@ final class KeychainDeviceBookStorage: DeviceBookStorage {
 
     /// `CezarKeychainGroup` in Info.plist: `$(AppIdentifierPrefix)…devices`, the entitlement's own value.
     init(bundle: Bundle = .main) {
-        let group = bundle.object(forInfoDictionaryKey: "CezarKeychainGroup") as? String
-        // Without a team the prefix is empty and the group cannot be the entitled one.
-        self.group = group.flatMap { $0.hasPrefix(".") || !$0.contains(".") ? nil : $0 }
+        group = KeychainGroup.shared(bundle)
     }
 
     func read() -> Data? {
