@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { DEFAULT_PHONE_PUSH_PREFS, type AttentionKind, type PhonePushPrefs } from '@open-mercato/cezar-contract';
+import { DEFAULT_PHONE_PUSH_PREFS, type AttentionKind, type PhonePushPrefs, type PhoneSignalSubject } from '@open-mercato/cezar-contract';
 import { outsideRelayScope } from '../relay/scope.ts';
 import { b64u, proofHeaders, postProof } from '../relay/wire.ts';
 
@@ -44,7 +44,7 @@ export interface RelayPushSinkDeps {
    * Stage 1: hands the signal to the phone's open in-session stream, so the phone can raise a local
    * notification. False when it has none. A live phone never also gets a relay push: no double notify.
    */
-  deliver?: (deviceId: string, managerId: string | undefined) => boolean;
+  deliver?: (deviceId: string, managerId: string | undefined, subject?: PhoneSignalSubject) => boolean;
   /** Some phone has a signal stream open, so a signal is worth arming with no push grant at all. */
   hasStreams?: () => boolean;
   /** 403 and 410 only, § 7. */
@@ -118,6 +118,8 @@ export class RelayPushSink {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private lastSentAt = -Infinity;
   private target: string | undefined;
+  /** The task the latest signal was about, for the in-session stream; never in the relay request. */
+  private subject: PhoneSignalSubject | undefined;
   /** What the signals since the last flush were about; each phone pushes only for kinds it chose. */
   private kinds = new Set<AttentionKind>();
   /** Phones a signal reached during their quiet hours, with its kinds: one push when the hours end. */
@@ -146,10 +148,14 @@ export class RelayPushSink {
     return this.target;
   }
 
-  /** Arms one send. Further signals before it fires only move the tap target and add their kind. */
-  signal(managerId: string, kind: AttentionKind = 'message'): void {
+  /**
+   * Arms one send. Further signals before it fires only move the tap target and add their kind. A task's
+   * signal names no manager and carries its subject (spec 2026-12-25-phone-reply-from-notification).
+   */
+  signal(managerId: string | undefined, kind: AttentionKind = 'message', subject?: PhoneSignalSubject): void {
     if (this.disposed || !this.deps.enabled() || !this.hasTargets()) return;
     this.target = managerId;
+    this.subject = subject;
     this.kinds.add(kind);
     if (this.timer) return;
     const delay = Math.max(PUSH_DEBOUNCE_MS, this.lastSentAt + PUSH_MIN_INTERVAL_MS - this.now());
@@ -269,7 +275,7 @@ export class RelayPushSink {
       }
       // One path per phone: its session if it has one, the relay only if it has none.
       if (this.deps.live(device.deviceId)) {
-        if (this.deps.deliver?.(device.deviceId, this.target)) delivered = true;
+        if (this.deps.deliver?.(device.deviceId, this.target, this.subject)) delivered = true;
         continue;
       }
       if (device.push) targets.push({ device, kinds });

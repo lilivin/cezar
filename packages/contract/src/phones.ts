@@ -91,8 +91,34 @@ export const setPhonePushGrantInputSchema = z.object({
   expiresAt: z.number().int().positive(),
 }).strict();
 /** `event: signal` on `GET /workspace/phone/signals`: sent instead of a push while that stream is open. */
-export const phoneSignalEventSchema = z.object({ managerId: z.string().optional() });
+/** The task a signal is about (spec 2026-12-25-phone-reply-from-notification). A manager's signal has none. */
+export const phoneSignalSubjectSchema = z.object({ projectId: z.string(), runId: z.string() });
+export type PhoneSignalSubject = z.infer<typeof phoneSignalSubjectSchema>;
+export const phoneSignalEventSchema = z.object({ managerId: z.string().optional(), subject: phoneSignalSubjectSchema.optional() });
 export type PhoneSignalEvent = z.infer<typeof phoneSignalEventSchema>;
+
+/**
+ * `GET /workspace/phone/latest`: what the calling phone was signalled about in the last hour, newest first,
+ * so its notification extension can name the task (spec 2026-12-25-phone-reply-from-notification § 2).
+ */
+export const phoneLatestItemSchema = z.object({
+  /** Stable per signal: `${runId}:${status}:${transition time}`. */
+  id: z.string(),
+  kind: z.enum(['review', 'failed', 'question']),
+  projectId: z.string(),
+  runId: z.string(),
+  /** The project's display name. */
+  workspace: z.string(),
+  /** The run's title, else the task's first line. */
+  title: z.string().max(80),
+  /** The last agent message, plain and cut at a sentence end; the open ask's question for `question`. */
+  summary: z.string().max(240),
+  /** ISO time of the transition. */
+  at: z.string(),
+});
+export type PhoneLatestItem = z.infer<typeof phoneLatestItemSchema>;
+export const phoneLatestResponseSchema = z.object({ items: z.array(phoneLatestItemSchema).max(5) });
+export type PhoneLatestResponse = z.infer<typeof phoneLatestResponseSchema>;
 
 export type SetPhonePushGrantInput = z.infer<typeof setPhonePushGrantInputSchema>;
 

@@ -4,7 +4,8 @@ import type {
   PhonePairingCodeResponse, PhonePushState, PhonesResponse, RelayAccountLocal, RelayAccountResendResponse, RelayAccountResponse, RelayAccountStatus,
   RelayKeepAwake, RelayStatus, SetPhonePushGrantInput, StartPhonePairingResponse, TestRelayAddressResponse,
 } from '@open-mercato/cezar-contract';
-import { DEFAULT_PHONE_PUSH_PREFS, type AttentionKind, type PhonePushPrefs, type PhonePushSettings } from '@open-mercato/cezar-contract';
+import { DEFAULT_PHONE_PUSH_PREFS, type AttentionKind, type PhonePushPrefs, type PhonePushSettings, type PhoneSignalSubject } from '@open-mercato/cezar-contract';
+import { PhoneLatestLog, type PhoneTaskSignal } from '../push/phone-latest.ts';
 import { RelayPushSink, type PushPost } from '../push/relay-sink.ts';
 import { cezarHomeDir } from '../paths.ts';
 import { loadWorkspaceConfigOrThrow, mergeWriteWorkspaceConfig } from '../workspace/config.ts';
@@ -23,6 +24,8 @@ import { openWebSocket, type SocketFactory } from './socket.ts';
 import { CLOSE, DEFAULT_RELAY_ORIGIN, b64u, fromB64u, parseRelayOrigin, resolveRelayAddress, type RelayAddress } from './wire.ts';
 
 export const PAIRINGS_PER_HOUR = 5;
+/** One open in-session stream: hands it the manager, or the task, a signal was about. */
+export type PhoneSignalSend = (managerId: string | undefined, subject?: PhoneSignalSubject) => void;
 const STATUS_POLL_MS = 60_000;
 /** **Check now** asks the relay itself, but not faster than this. */
 const STATUS_CHECK_MS = 10_000;
@@ -141,7 +144,9 @@ export class RelayService {
   private readonly probeSeed = randomBytes(32);
   private readonly push: RelayPushSink;
   /** Each phone's open `GET /workspace/phone/signals` streams (stage 1), ended with its session. */
-  private readonly signalStreams = new Map<string, Set<(managerId: string | undefined) => void>>();
+  private readonly signalStreams = new Map<string, Set<PhoneSignalSend>>();
+  /** What each phone was signalled about lately, for its notification extension (spec 2026-12-25). */
+  private readonly latest = new PhoneLatestLog();
   private pushCount: (kinds: readonly AttentionKind[]) => Promise<number> = async () => 0;
   private readonly accountFile: RelayAccountFile;
   private readonly accounts: RelayAccountClient;
@@ -172,10 +177,10 @@ export class RelayService {
       seed: async () => (this.identity ?? (await this.identityStore.load()))?.edSeed ?? null,
       devices: () => this.devices.list(),
       live: (deviceId) => this.sessions.get(deviceId)?.proven === true,
-      deliver: (deviceId, managerId) => {
+      deliver: (deviceId, managerId, subject) => {
         const streams = this.signalStreams.get(deviceId);
         if (!streams || streams.size === 0) return false;
-        for (const send of streams) send(managerId);
+        for (const send of streams) send(managerId, subject);
         return true;
       },
       hasStreams: () => [...this.signalStreams.values()].some((streams) => streams.size > 0),
@@ -205,9 +210,36 @@ export class RelayService {
     this.pushCount = count;
   }
 
-  /** A manager wants the user. Carries the manager id for the tap and the kind, never what it said. */
-  signalPush(managerId: string, kind: AttentionKind): void {
-    this.push.signal(managerId, kind);
+  /**
+   * A manager wants the user, or a task settled. Carries the manager id or the task's subject for the tap
+   * and the kind, never what was said; neither reaches the relay request.
+   */
+  signalPush(managerId: string | undefined, kind: AttentionKind, subject?: PhoneSignalSubject): void {
+    this.push.signal(managerId, kind, subject);
+  }
+
+  /**
+   * A top-level run entered review, failed or a wait on the user (spec 2026-12-25-phone-reply-from-notification
+   * § 1). Each phone that pushes this kind remembers it for `GET /workspace/phone/latest`; then one signal.
+   */
+  signalTask(task: PhoneTaskSignal): void {
+    if (pushBlocked(this.env)) return;
+    let wanting: string[] = [];
+    try {
+      wanting = this.devices.list().filter((device) => (device.prefs ?? DEFAULT_PHONE_PUSH_PREFS).push.includes(task.kind)).map((device) => device.deviceId);
+    } catch {
+      // An unreadable list has nobody to remember it for.
+    }
+    if (wanting.length === 0) return;
+    this.latest.record(wanting, task);
+    this.signalPush(undefined, task.kind, { projectId: task.projectId, runId: task.runId });
+  }
+
+  /** The calling phone's recent task signals, newest first; `'off'` under `CEZ_PUSH=0`, `null` for a device with no row. */
+  phoneLatest(deviceId: string): PhoneTaskSignal[] | 'off' | null {
+    if (pushBlocked(this.env)) return 'off';
+    if (!this.devices.get(deviceId)) return null;
+    return this.latest.list(deviceId, this.now());
   }
 
   /** Some phone could hear a count push: a grant, an app that understands `count`, and push not blocked.
@@ -248,7 +280,7 @@ export class RelayService {
    * Stage 1 (spec R5): while this stream is open, the phone's signals come here and never through
    * the relay. `null` for a device with no row or under `CEZ_PUSH=0`. Returns the unsubscribe.
    */
-  openSignalStream(deviceId: string, send: (managerId: string | undefined) => void): (() => void) | null {
+  openSignalStream(deviceId: string, send: PhoneSignalSend): (() => void) | null {
     if (pushBlocked(this.env) || !this.devices.get(deviceId)) return null;
     const streams = this.signalStreams.get(deviceId) ?? new Set();
     streams.add(send);
