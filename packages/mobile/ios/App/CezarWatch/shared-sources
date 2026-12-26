@@ -1,0 +1,9 @@
+# The App sources the watch app also compiles, relative to ios/App/App: Foundation and Security only
+# (spec 2026-12-25-phone-reply-from-notification § 1b). The watch holds no relay code and no keys.
+# scripts/sync-xcode-sources.mjs adds each to the CezarWatch target, beside the Swift files in this directory.
+Shell/KeychainGroup.swift
+Shell/Reply/InboxShown.swift
+Shell/Watch/WatchCountStore.swift
+Shell/Watch/WatchDrafts.swift
+Shell/Watch/WatchMessage.swift
+Shell/Watch/WatchText.swift

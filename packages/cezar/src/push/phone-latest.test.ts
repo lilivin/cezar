@@ -2,9 +2,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { phoneLatestResponseSchema } from '@open-mercato/cezar-contract';
+import { phoneInboxResponseSchema, phoneLatestResponseSchema } from '@open-mercato/cezar-contract';
 import type { RunRecord } from '../runs/store.ts';
-import { PHONE_LATEST_MAX, PhoneLatestLog, lastAgentText, phoneLatestItems, phoneSummary, phoneTitle, type PhoneTaskSignal } from './phone-latest.ts';
+import { PHONE_INBOX_MAX, PHONE_LATEST_MAX, PhoneLatestLog, phoneInboxAt, phoneInboxItems, lastAgentText, phoneLatestItems, phoneSummary, phoneTitle, type PhoneTaskSignal } from './phone-latest.ts';
 
 const NOW = Date.parse('2026-12-25T10:00:00.000Z');
 const at = (minutesAgo: number) => new Date(NOW - minutesAgo * 60_000).toISOString();
@@ -114,5 +114,50 @@ describe('phoneLatestItems', () => {
 
   it('reads nothing from a run with no event file', () => {
     expect(lastAgentText(join(tmpdir(), 'no-such-dir-for-cez'), 'r')).toBeUndefined();
+  });
+});
+
+describe('phoneInboxItems (spec § 1b)', () => {
+  let dataDir: string | undefined;
+  afterEach(() => { if (dataDir) rmSync(dataDir, { recursive: true, force: true }); dataDir = undefined; });
+
+  it('lists every top-level run waiting on the user across projects, newest first, with no time window', () => {
+    dataDir = mkdtempSync(join(tmpdir(), 'cez-phone-inbox-'));
+    mkdirSync(join(dataDir, 'runs'));
+    writeFileSync(join(dataDir, 'runs', 'old.ndjson'), JSON.stringify({ seq: 1, ts: at(600), type: 'text', text: 'Finished **yesterday**.' }));
+    const animations = [
+      run('old', { finishedAt: at(600) }),
+      run('busy', { status: 'running', startedAt: at(1) }),
+      run('done', { status: 'done', finishedAt: at(2) }),
+      run('child', { finishedAt: at(3), dispatch: { parentRunId: 'old' } } as unknown as Partial<RunRecord>),
+      run('hidden', { finishedAt: at(4), archived: true }),
+      run('ask', {
+        status: 'waiting', waitingSince: at(5), finishedAt: at(50),
+        asks: [{ requestId: 'q1', askedAt: at(5), questions: [{ header: 'Pick', question: 'Which voice?', multiSelect: false, options: [] }] }],
+      } as unknown as Partial<RunRecord>),
+    ];
+    const site = [run('broke', { status: 'failed', finishedAt: at(10) })];
+    const items = phoneInboxItems([
+      { id: 'anim', workspace: 'Animations', dataDir, runs: () => animations },
+      { id: 'site', workspace: 'Site', runs: () => site },
+      { id: 'bad', workspace: 'Unreadable', runs: () => { throw new Error('torn index'); } },
+    ]);
+    expect(items.map((item) => `${item.projectId}/${item.runId}:${item.kind}`)).toEqual(['anim/ask:question', 'site/broke:failed', 'anim/old:review']);
+    expect(items[0]).toEqual({
+      id: `ask:waiting:${at(5)}`, kind: 'question', projectId: 'anim', runId: 'ask', workspace: 'Animations',
+      title: 'Task ask', summary: 'Which voice?', at: at(5),
+    });
+    expect(items[2]?.summary).toBe('Finished yesterday.');
+    expect(phoneInboxResponseSchema.parse({ items })).toEqual({ items });
+  });
+
+  it('caps at twenty and keys an item on its transition time', () => {
+    const runs = Array.from({ length: 25 }, (_, index) => run(`r${index}`, { finishedAt: at(index) }));
+    const items = phoneInboxItems([{ id: 'p', workspace: 'W', runs: () => runs }]);
+    expect(items).toHaveLength(PHONE_INBOX_MAX);
+    expect(items[0]?.runId).toBe('r0');
+    expect(items.at(-1)?.runId).toBe('r19');
+    expect(phoneInboxAt({ status: 'review', createdAt: at(9), startedAt: at(8) })).toBe(at(8));
+    expect(phoneInboxAt({ status: 'waiting', createdAt: at(9), finishedAt: at(7), waitingSince: at(6) })).toBe(at(6));
   });
 });

@@ -1,0 +1,8 @@
+# The polling and watch classes (spec 2026-12-25-phone-reply-from-notification § 1b), with the reply,
+# shell, relay, lock and switcher classes they read.
+ios/App/App/Shell/*.swift
+ios/App/App/Shell/Relay/*.swift
+ios/App/App/Shell/Reply/*.swift
+ios/App/App/Shell/Switcher/*.swift
+ios/App/App/Shell/Watch/*.swift
+ios/App/App/Shell/Lock/LockPolicy.swift

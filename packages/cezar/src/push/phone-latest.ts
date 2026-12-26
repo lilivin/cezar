@@ -180,3 +180,56 @@ export function phoneLatestItems(signals: readonly PhoneTaskSignal[], project: (
   }
   return items;
 }
+
+export const PHONE_INBOX_MAX = 20;
+
+/**
+ * When a run entered the state it waits on the user in. Stable while it stays there, so a polling phone
+ * keys an item on it and notifies once per transition.
+ */
+export function phoneInboxAt(run: Pick<RunRecord, 'status' | 'createdAt' | 'startedAt' | 'finishedAt' | 'waitingSince' | 'awaitingAnswerSince'>): string {
+  if (run.status === 'waiting') return run.waitingSince ?? run.awaitingAnswerSince ?? run.finishedAt ?? run.startedAt ?? run.createdAt;
+  return run.finishedAt ?? run.startedAt ?? run.createdAt;
+}
+
+export interface PhoneInboxProject {
+  id: string;
+  /** The project's display name. */
+  workspace: string;
+  dataDir?: string | undefined;
+  runs: () => readonly RunRecord[];
+}
+
+/**
+ * Everything waiting on the user now (spec 2026-12-25-phone-reply-from-notification § 1b): every top-level
+ * run in review, failed or waiting, newest first, capped. Summaries are read only for the items kept.
+ */
+export function phoneInboxItems(projects: readonly PhoneInboxProject[], max = PHONE_INBOX_MAX): PhoneLatestItem[] {
+  const waiting: Array<{ project: PhoneInboxProject; run: RunRecord; kind: PhoneTaskKind; at: string }> = [];
+  for (const project of projects) {
+    let runs: readonly RunRecord[];
+    try {
+      runs = project.runs();
+    } catch {
+      continue;
+    }
+    for (const run of runs) {
+      const kind = phoneTaskKind(run);
+      if (kind) waiting.push({ project, run, kind, at: phoneInboxAt(run) });
+    }
+  }
+  waiting.sort((a, b) => b.at.localeCompare(a.at));
+  return waiting.slice(0, max).map(({ project, run, kind, at }) => {
+    const question = kind === 'question' ? openAskQuestion(run) : undefined;
+    return {
+      id: `${run.id}:${run.status}:${at}`,
+      kind,
+      projectId: project.id,
+      runId: run.id,
+      workspace: project.workspace,
+      title: phoneTitle(run),
+      summary: phoneSummary(question ?? (project.dataDir ? lastAgentText(project.dataDir, run.id) : undefined)),
+      at,
+    };
+  });
+}

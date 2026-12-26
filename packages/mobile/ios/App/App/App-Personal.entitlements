@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The Personal configuration (spec 2026-12-25-phone-reply-from-notification § 1b): App.entitlements without
+     aps-environment, which a free personal team cannot sign. Keychain sharing stays: it needs no capability. -->
+<plist version="1.0">
+<dict>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)com.openmercato.cezar.mobile</string>
+		<string>$(AppIdentifierPrefix)com.openmercato.cezar.mobile.devices</string>
+	</array>
+</dict>
+</plist>

@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { phoneLatestResponseSchema, phoneSignalEventSchema } from '@open-mercato/cezar-contract';
+import { phoneInboxResponseSchema, phoneLatestResponseSchema, phoneSignalEventSchema } from '@open-mercato/cezar-contract';
 import { basename } from 'node:path';
 import { RunStore } from '../runs/store.ts';
 import { createApp } from '../server/server.ts';
@@ -347,6 +347,38 @@ describe('/workspace/phone/latest (spec 2026-12-25-phone-reply-from-notification
     // Answered from the desktop: the item drops out.
     store.updateRun(run.id, { status: 'running' });
     expect(await (await latest(app)).json()).toEqual({ items: [] });
+  });
+
+  const inbox = (app: ReturnType<typeof makeApp>, deviceId = DEVICE): Promise<Response> =>
+    Promise.resolve(runInRelayScope({ deviceId }, () => app.request('/api/v1/workspace/phone/inbox')));
+
+  it('inbox (§ 1b) refuses like latest: outside a relay scope, for a device with no row, and under CEZ_PUSH=0', async () => {
+    const app = makeApp();
+    expect((await app.request('/api/v1/workspace/phone/inbox', { headers: { host: '127.0.0.1' } })).status).toBe(403);
+    expect((await inbox(app, 'ZZZZZZZZZZZZZZZZZZZZZZ')).status).toBe(404);
+    process.env.CEZ_PUSH = '0';
+    expect((await inbox(app)).status).toBe(409);
+  });
+
+  it('inbox (§ 1b) lists what waits on the user now, signalled or not, newest first, until it moves on', async () => {
+    const reviewed = store.createRun({ title: 'Ten intro loops', workflow: 'quick-task', task: 'Render ten intro loops', steps: [] });
+    store.appendEvent(reviewed.id, { type: 'text', text: 'Rendered **10 loops**.' });
+    store.updateRun(reviewed.id, { status: 'review', finishedAt: '2026-12-25T09:00:00.000Z' });
+    const failed = store.createRun({ title: 'Deploy', workflow: 'quick-task', task: 'Deploy', steps: [] });
+    store.updateRun(failed.id, { status: 'failed', finishedAt: '2026-12-25T09:30:00.000Z' });
+    const busy = store.createRun({ title: 'Busy', workflow: 'quick-task', task: 'Busy', steps: [] });
+    store.updateRun(busy.id, { status: 'running' });
+    // Built after the transitions: no signal was ever raised, and the inbox still lists them.
+    const app = makeApp();
+    const body = phoneInboxResponseSchema.parse(await (await inbox(app)).json());
+    expect(body.items.map((item) => `${item.runId}:${item.kind}`)).toEqual([`${failed.id}:failed`, `${reviewed.id}:review`]);
+    expect(body.items[1]).toMatchObject({
+      id: `${reviewed.id}:review:2026-12-25T09:00:00.000Z`, workspace: basename(repoRoot), title: 'Ten intro loops',
+      summary: 'Rendered 10 loops.', at: '2026-12-25T09:00:00.000Z',
+    });
+    store.updateRun(failed.id, { status: 'running' });
+    const after = phoneInboxResponseSchema.parse(await (await inbox(app)).json());
+    expect(after.items.map((item) => item.runId)).toEqual([reviewed.id]);
   });
 
   it('raises nothing for a dispatched child', async () => {

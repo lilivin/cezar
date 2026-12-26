@@ -70,6 +70,14 @@ enum ShellServices {
     static let replies = ReplyDelivery(drafts: replyDrafts, sender: ReplySender(userAgent: userAgent), servers: { connector.list() },
                                        link: { ConnectionsReplyLink(relay: relay, server: $0) })
 
+    /// Polling for a build with no push, and the watch's inbox (spec 2026-12-25-phone-reply-from-notification § 1b).
+    static let inboxPoller = InboxPoller(servers: { connector.list() }, link: { ConnectionsReplyLink(relay: relay, server: $0) },
+                                         fetch: InboxFetch(userAgent: userAgent), shown: InboxShown(directory: directory)) { InboxRefresh.post($0) }
+    static let inboxRefresh = InboxRefresh(poller: inboxPoller) { PhoneWatchLink.shared.share($0) }
+    static let watchBridge = WatchBridge(inbox: { inboxRefresh.roundForWatch() }, delivery: replies) {
+        DispatchQueue.main.sync { AppLock.shared.holdsReply() }
+    }
+
     /// At launch: device keys move into the keychain group the extension shares, and the book takes each
     /// relay server's fields, so the extension can open a link for a push. Idempotent; a locked phone waits for the next launch.
     static func shareWithExtension() {

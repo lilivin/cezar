@@ -140,7 +140,7 @@ jobs:
           retention-days: 7
 
   ios:
-    name: iOS plain classes and simulator build
+    name: iOS plain classes and simulator builds (app, watch, Personal)
     needs: changes
     if: needs.changes.outputs.ios == 'true'
     # The same image and Xcode as mobile-release.yml's iOS job, so CI meets Xcode 27 errors first.
@@ -167,4 +167,15 @@ jobs:
       - name: Simulator build, unsigned
         run: |
           xcodebuild -project ios/App/App.xcodeproj -scheme App -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+      # The watch app and its complication alone, for the watchOS simulator (the App build above embeds them too).
+      - name: Watch app build, watchOS simulator, unsigned
+        run: |
+          xcodebuild -project ios/App/App.xcodeproj -target CezarWatch -configuration Debug -sdk watchsimulator \
+            CODE_SIGNING_ALLOWED=NO build
+      # The owner's free personal build (spec 2026-12-25-phone-reply-from-notification § 1b), with the
+      # placeholder team and prefix personal-build.xcconfig falls back to without a Personal.xcconfig.
+      - name: Personal configuration build, unsigned
+        run: |
+          xcodebuild -project ios/App/App.xcodeproj -scheme 'App Personal' -configuration Personal \
             -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
