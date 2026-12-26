@@ -159,3 +159,70 @@ as "Task no longer exists".
   `/continue`), and draft keep and restore. `npm run typecheck:ios` covers the NSE target.
 - Contract parity for `latest` and the `subject` on `PhoneSignalEvent`.
 - Manual, on the owner's devices: a task settles, the watch buzzes, dictate a reply, the task resumes.
+
+## Stage 1b: the owner's free personal build, with no push (decided 2026-12-26)
+
+The owner will not pay for the Apple Developer Program. A free personal team cannot use Push
+Notifications, an app it signs expires after 7 days (re-signed from Xcode or SideStore), and it
+cannot use the bundle ID `com.openmercato.cezar.mobile`, which belongs to the Open Mercato team. So
+the relay's APNs path, and with it the NSE, can never fire for this build. Stage 1b gets as close as
+it can without push. Everything above stays as it is for the official app.
+
+### Personal build configuration
+
+- A `Personal` configuration (or an xcconfig override) reads `DEVELOPMENT_TEAM` and a bundle prefix
+  from an **uncommitted** `ios/Personal.xcconfig`, for example `com.<owner>.cezar`. A committed
+  `Personal.xcconfig.example` documents the keys.
+- In that configuration, drop the `aps-environment` entitlement, and anything else a personal team
+  refuses. Keep keychain sharing. The official configuration is unchanged.
+- The app still pairs through the public relay, which does not care about the bundle ID.
+
+### Polling instead of push (iPhone)
+
+- `BGAppRefreshTask` (`UIBackgroundModes: fetch`), requested at about 15 minutes. iOS decides the real
+  cadence. Each run opens one relay link per saved relay cezar and reads
+  `GET /api/v1/workspace/phone/inbox`.
+- For every item it has not shown yet, it posts a **local** notification with today's reply content and
+  the `cezar.reply` category, so Reply, `ReplyDelivery`, drafts and the Apple Watch mirroring all work
+  as in Stage 1. Shown ids are kept per cezar.
+- The same poll runs on app foreground and when the watch asks (below).
+
+### `GET /api/v1/workspace/phone/inbox` (cezar)
+
+- Relay-scoped like `latest` (403/404/409 the same). It returns everything waiting on the user **now**,
+  with no time window: every top-level run in `review`, `failed` or `waiting`, in the `phoneLatestItemSchema`
+  shape, newest first, at most 20.
+- It reuses `phone-latest.ts` for the title and summary. The contract goes in `packages/contract` first,
+  with parity tests and the BACKWARD_COMPATIBILITY.md §2 inventory, chained beside `latest`.
+
+### Apple Watch app (watchOS, SwiftUI, embedded in the iOS app)
+
+- It talks to the iPhone app over `WatchConnectivity`. `sendMessage` wakes the iPhone app in the
+  background, and the iPhone does the relay call. The watch holds no relay keys.
+  - Messages: `inbox` → items, and `reply {projectId, runId, text, idempotencyKey}` → result.
+  - The protocol is JSON with a version field.
+- Screens:
+  - **Inbox**: workspace, title and age.
+  - **Item**: the summary, with **Read** (`AVSpeechSynthesizer`, the device language, Polish when the
+    phone is Polish) and **Reply** (system dictation or Scribble, the transcript shown, then **Send**).
+- A complication shows the waiting count.
+- `WKApplicationRefreshBackgroundTask` asks the iPhone for the inbox about every 15–30 minutes (the
+  system's budget), and posts a local watch notification for new items, with Reply.
+- When the iPhone is unreachable, the watch says so and keeps a typed reply as a draft, to send on the
+  next contact.
+
+### What the owner must do (cannot be automated)
+
+1. Install Xcode with the iOS and watchOS platforms. That is roughly 20+ GB, and the Mac has about
+   23 GB free. The T7 is exFAT, so Xcode cannot live on it directly: an APFS disk image on the T7, with
+   Xcode inside it, works.
+2. Sign in with an Apple ID in Xcode (Settings → Accounts). This creates the free personal team.
+3. Turn on Developer Mode on the iPhone and the watch, build the `Personal` configuration to the
+   iPhone, and re-sign every 7 days (or set up SideStore).
+
+### Honest limits
+
+- A notification comes when iOS or watchOS grants a background run: typically 15–60 minutes, less often
+  on low battery or for an app opened rarely.
+- Opening the app or the watch app always refreshes at once.
+- The free account also caps sideloaded apps at 3 per device and new App IDs at 10 per week.
