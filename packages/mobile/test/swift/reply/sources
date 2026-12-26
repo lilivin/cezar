@@ -4,3 +4,4 @@ ios/App/App/Shell/Relay/*.swift
 ios/App/App/Shell/Reply/*.swift
 ios/App/App/Shell/Switcher/*.swift
 ios/App/App/Shell/Lock/LockPolicy.swift
+ios/App/App/Shell/Watch/WatchMessage.swift
