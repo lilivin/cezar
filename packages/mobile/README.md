@@ -223,6 +223,68 @@ and there is no web view (the limit is about 24 MB).
 | Category, background task, notices | `Shell/Reply/ReplyCategory.swift`, `Push/ReplyHandler.swift`, `Push/PushReceiver.swift` |
 | The extension | `NotificationService/NotificationService.swift` |
 
+### Polling and the Apple Watch app (iOS, stage 1b)
+
+Spec `.ai/specs/2026-12-25-phone-reply-from-notification.md` § 1b, for a build that gets no push.
+
+- **Polling.** Only the `Personal` configuration polls: its generated `App/Info-Personal.plist` permits the
+  `cezar.inbox.refresh` `BGAppRefreshTask` (`UIBackgroundModes: fetch`), and the official `Info.plist` does
+  not, so the official app never registers it. iOS runs it when it likes, typically every 15 to 60
+  minutes; every foreground runs one too. A round opens one relay link per saved relay cezar, reads
+  `GET /api/v1/workspace/phone/inbox`, and posts a local notification with the `cezar.reply` category for
+  each item not shown yet (shown ids are kept per cezar, at most 5 notices a round). The first round for a
+  cezar only records what already waits. Reply, drafts, the lock and Open then work as for a push.
+- **Watch app** (`CezarWatch`, watchOS 10, SwiftUI, embedded in the iOS app in every configuration): an
+  Inbox (workspace, title, age), an Item screen with **Read** (`AVSpeechSynthesizer` in the watch's language)
+  and **Reply** (system dictation, Scribble or keyboard, the transcript shown, then **Send**). It talks only
+  to the iPhone app over WatchConnectivity, JSON with a version (`Shell/Watch/WatchMessage.swift`): `inbox`
+  and `reply`. The iPhone app does the relay call, so the watch holds no keys. When the iPhone cannot be
+  reached the watch says so and keeps the reply as a draft, sent with its own idempotency key on the next
+  contact. A background refresh about every 20 minutes asks the iPhone for the inbox and posts a watch
+  notification for each new item, under the iPhone's own id for it. Its Reply opens the item for dictation.
+- **Complication** (`CezarWatchWidget`, WidgetKit): the waiting count, which the watch app writes into a
+  keychain group the two share (`com.openmercato.cezar.mobile.watch`). No App Group is involved.
+
+| Part | Where |
+| --- | --- |
+| Inbox parse, fetch, notification ids | `Shell/Reply/PhoneInbox.swift` |
+| Shown ids, a polling round | `Shell/Reply/InboxShown.swift`, `Shell/Reply/InboxPoller.swift` |
+| Background task and local notifications | `Push/InboxRefresh.swift` |
+| Watch protocol, iPhone side, drafts, words, count | `Shell/Watch/*.swift`, `WatchLink/PhoneWatchLink.swift` |
+| The watch app and complication | `CezarWatch/`, `CezarWatchWidget/` (each with a `shared-sources` list of App files) |
+
+## Personal free build
+
+For your own iPhone and Apple Watch with a free Apple ID and no paid Apple Developer Program. A free
+personal team cannot sign Push Notifications, cannot use `com.openmercato.cezar.mobile` (that id belongs to
+the Open Mercato team), and its apps expire after 7 days. The `Personal` configuration therefore uses your
+own team and bundle prefix, drops `aps-environment`, keeps keychain sharing (which needs no capability),
+and polls instead of receiving pushes (above). The relay does not care about the bundle id, so pairing
+works as usual.
+
+1. **Xcode with the iOS and watchOS platforms.** That is 20 GB or more. If the Mac's disk is short, Xcode
+   can live on an external disk only inside an APFS volume, not on exFAT. Make a disk image on that disk
+   and keep Xcode in it:
+   `hdiutil create -size 60g -fs APFS -volname Xcode /Volumes/<disk>/Xcode.sparseimage`, then open it,
+   move `Xcode.app` into `/Volumes/Xcode`, and `sudo xcode-select -s /Volumes/Xcode/Xcode.app`. Open Xcode
+   once and install the iOS and watchOS platforms (Settings → Components).
+2. **Your Apple ID in Xcode**: Settings → Accounts → +. This creates your free "Personal Team".
+3. **Developer Mode** on the iPhone (Settings → Privacy & Security → Developer Mode) and on the watch
+   (the same place on the watch, after it shows up in Xcode's Devices window).
+4. **Your team and prefix**: `cp ios/Personal.xcconfig.example ios/Personal.xcconfig` and fill in
+   `DEVELOPMENT_TEAM` (shown in Xcode under Signing & Capabilities once you pick your Personal Team) and
+   `CEZ_BUNDLE_PREFIX`, for example `com.yourname.cezar`. Git ignores `Personal.xcconfig`.
+5. **Build**: `npm ci && npx cap sync ios && npx cap open ios`, pick the **App Personal** scheme and your
+   iPhone, and press Run. For the watch, run the **CezarWatch Personal** scheme on the watch, or install it
+   from the iPhone's Watch app. Allow notifications on both.
+6. **Every 7 days** the free signature expires: plug in and press Run again, or let
+   [SideStore](https://sidestore.io) re-sign it on the phone.
+
+Limits of the free account: 3 sideloaded apps per device, 10 new App IDs a week (this build uses four:
+the app, its notification extension, the watch app and its complication). Notifications arrive when iOS or
+watchOS grants a background run, typically every 15 to 60 minutes and less often on low battery. Opening
+the app or the watch app refreshes at once.
+
 ## Icons and splash
 
 Every launcher icon, splash and the connect screen's mark come from `docs/brand/cezar-icon-black.svg`
