@@ -1,5 +1,7 @@
-import { spawn as nodeSpawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn as nodeSpawn, spawnSync } from './process-launch.ts';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { disclaimedCommand } from './disclaim-spawn.ts';
+import { spawnableCommand } from './windows-shim.ts';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve as resolvePath } from 'node:path';
 import type {
@@ -12,11 +14,13 @@ import type {
   ContentBlock,
   SessionOptions,
 } from './agent-runner.js';
-import { trackChildExit } from './agent-runner.js';
+import { assertReasoningEffortSupported, isSignalTerminationExit, trackChildExit } from './agent-runner.js';
+import { holdForOwnShutdown, ownShutdownExitMessage, ownSignalBehindExit } from './process-signals.ts';
 import { buildChildEnv } from './agent-env.js';
 import { readNdjson } from './ndjson.js';
 import { createPiUiState, mapPiRpcMessage, piTurnStarted } from './pi-ui-mapper.js';
 import { V1TextCoalescer } from './v1-text-coalescer.js';
+import { armInactivityDeadline, inactivityTimeoutMessage } from './inactivity-deadline.ts';
 
 const DEFAULT_TIMEOUT_MS = 30 * 60_000;
 const KILL_GRACE_MS = 10_000;
@@ -25,7 +29,7 @@ const AUTO_END_DELAY_MS = 250;
 export interface PiRunnerOptions {
   /** Override the binary name/path; defaults to `pi` on PATH (`CEZ_PI_BIN`). */
   bin?: string;
-  /** Wall-clock timeout for a run (ms); per-spec `timeoutMs` still wins. */
+  /** Inactivity timeout for a run (ms); per-spec `timeoutMs` still wins. */
   timeoutMs?: number;
 }
 
@@ -59,18 +63,25 @@ export class PiRunner implements AgentRunner {
     onEvent?: (event: AgentEvent) => void,
     opts: SessionOptions = {},
   ): AgentSession {
+    assertReasoningEffortSupported('pi', spec.reasoningEffort);
     const env = buildChildEnv({ backend: this.backend, extraEnv: spec.env });
-    const [file, argv] = disclaimedCommand(this.bin, buildPiArgs(spec), env);
+    const [file, argv] = disclaimedCommand(this.bin, buildPiArgs(spec, { sessionIdFlag: piSupportsSessionId(this.bin, env) }), env);
     const child = nodeSpawn(file, argv, { cwd: spec.cwd, env });
     // EPIPE from a write racing the child's exit arrives as an async 'error' (acfb01e4).
     child.stdin.on('error', () => {});
     let open = true;
     let settled = true;
     let timedOut = false;
+    // A SIGTERM cezar sent (end watchdog, interrupt) comes back as exit 143 — not an agent failure (#703).
+    let terminatedByCezar = false;
+    const startedAt = Date.now();
     let autoEndTimer: NodeJS.Timeout | undefined;
     let killTimer: NodeJS.Timeout | undefined;
     let hardKillTimer: NodeJS.Timeout | undefined;
     const hasExited = trackChildExit(child);
+    child.once('exit', () => {
+      open = false;
+    });
     let piUi = createPiUiState();
     const textChunks: string[] = [];
     // Pi streams one assistant message at a time, without a stable message id.
@@ -131,13 +142,18 @@ export class PiRunner implements AgentRunner {
       if (!open) return;
       open = false;
       child.stdin.end();
-      killTimer = setTimeout(() => child.exitCode == null && child.kill('SIGTERM'), KILL_GRACE_MS);
+      killTimer = setTimeout(() => {
+        if (child.exitCode != null) return;
+        terminatedByCezar = true;
+        child.kill('SIGTERM');
+      }, KILL_GRACE_MS);
       killTimer.unref?.();
     };
     const interrupt = (): void => {
       if (!open) return;
       write({ type: 'abort' });
       open = false;
+      terminatedByCezar = true;
       child.kill('SIGTERM');
     };
     const hardStop = (): void => {
@@ -159,18 +175,15 @@ export class PiRunner implements AgentRunner {
     ]);
 
     const limitMs = spec.timeoutMs ?? this.timeoutMs;
-    const deadline =
-      limitMs > 0
-        ? setTimeout(() => {
-            timedOut = true;
-            interrupt();
-          }, limitMs)
-        : undefined;
-    deadline?.unref?.();
+    const deadline = armInactivityDeadline(limitMs, () => {
+      timedOut = true;
+      interrupt();
+    });
 
     const result = (async (): Promise<AgentRunResult> => {
       try {
         for await (const line of readNdjson(child.stdout)) {
+          deadline.touch();
           let value: unknown;
           try {
             value = JSON.parse(line);
@@ -236,7 +249,7 @@ export class PiRunner implements AgentRunner {
           }
         }
       } finally {
-        if (deadline) clearTimeout(deadline);
+        deadline.clear();
         if (autoEndTimer) clearTimeout(autoEndTimer);
         if (killTimer) clearTimeout(killTimer);
         if (hardKillTimer) clearTimeout(hardKillTimer);
@@ -248,10 +261,24 @@ export class PiRunner implements AgentRunner {
       const exitCode = await waitForExit(child);
       if (spawnError) throw spawnError;
       if (timedOut) {
-        const message = `pi CLI timed out after ${Math.round((limitMs / 60_000) * 10) / 10}m and was killed`;
+        const message = inactivityTimeoutMessage('pi CLI', limitMs, deadline.expiredBy);
         onEvent?.({ type: 'error', message });
         onEvent?.({ type: 'done' });
         return { text: textChunks.join('\n').trim(), toolCalls, tokensUsed, sessionId };
+      }
+      if (terminatedByCezar && isSignalTerminationExit(exitCode)) {
+        onEvent?.({ type: 'note', message: `pi CLI did not exit on its own after close; terminated by cezar (code ${exitCode})` });
+        opts.onUiEvent?.({ type: 'session.ended', reason: settled ? piUi.stopReason : 'cancelled' });
+        onEvent?.({ type: 'done' });
+        return { text: textChunks.join('\n').trim(), toolCalls, tokensUsed, sessionId };
+      }
+      // The signal reached cezar too (unit stop, Ctrl-C): its shutdown, not a crash (telemetry 3ac6bbe3).
+      const ownSignal = terminatedByCezar ? undefined : await ownSignalBehindExit(exitCode, startedAt);
+      if (ownSignal) {
+        await holdForOwnShutdown();
+        const message = ownShutdownExitMessage('pi CLI', ownSignal, exitCode!);
+        onEvent?.({ type: 'error', message });
+        throw new Error(message);
       }
       if (exitCode !== 0 && exitCode !== null) {
         const detail = stderr.join('').trim().split('\n').slice(-3).join(' | ');
@@ -282,14 +309,47 @@ export class PiRunner implements AgentRunner {
   }
 }
 
-export function buildPiArgs(spec: AgentRunSpec): string[] {
+export interface PiCaps {
+  /** pi accepts `--session-id <id>` (create-or-open an exact id); older pi rejects it as an unknown option. */
+  sessionIdFlag: boolean;
+}
+
+/**
+ * Newer pi: `--session-id` both creates and reopens an exact id, so it also covers a resume whose
+ * session file was never written (`--session` would say "No session found"). Older pi has no such
+ * flag: a fresh run takes no session flag (the id is discovered via get_state) and resume uses `--session`.
+ */
+export function buildPiArgs(spec: AgentRunSpec, caps: PiCaps = { sessionIdFlag: true }): string[] {
   const args = ['--mode', 'rpc'];
-  if (spec.sessionId) args.push(spec.resume ? '--session' : '--session-id', spec.sessionId);
+  if (spec.sessionId) {
+    if (caps.sessionIdFlag) args.push('--session-id', spec.sessionId);
+    else if (spec.resume) args.push('--session', spec.sessionId);
+  }
   if (spec.systemPrompt) args.push('--append-system-prompt', spec.systemPrompt);
   if (spec.model) args.push('--model', spec.model);
   const tools = piTools(spec.allowedTools ?? [], spec.bashAllowlist);
   if (tools.length > 0) args.push('--tools', tools.join(','));
   return args;
+}
+
+const sessionIdSupport = new Map<string, boolean>();
+
+/** Probes `pi --help` once per binary per process; any doubt assumes the current flag. */
+export function piSupportsSessionId(bin: string, env: NodeJS.ProcessEnv): boolean {
+  if (process.env.CEZ_DRY_RUN === '1') return true;
+  const cached = sessionIdSupport.get(bin);
+  if (cached !== undefined) return cached;
+  let supported = true;
+  try {
+    const [file, argv] = spawnableCommand(bin, ['--help'], { env });
+    const out = spawnSync(file, argv, { env, encoding: 'utf8', timeout: 5000, input: '', windowsHide: true });
+    const text = `${out.stdout ?? ''}${out.stderr ?? ''}`;
+    if (out.status === 0 && text.includes('--session')) supported = text.includes('--session-id');
+  } catch {
+    /* keep the default */
+  }
+  sessionIdSupport.set(bin, supported);
+  return supported;
 }
 
 function piTools(tools: string[], bashAllowlist?: string[]): string[] {

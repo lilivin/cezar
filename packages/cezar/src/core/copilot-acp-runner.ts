@@ -1,4 +1,7 @@
-import { spawn as nodeSpawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { readOnlyPermissionOutcome } from './junie-runner.ts';
+import { installHintCommand } from './agent-install.ts';
+import { spawn as nodeSpawn } from './process-launch.ts';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { statSync } from 'node:fs';
 import { dirname, resolve as resolvePath } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +17,7 @@ import {
   type AgentSession,
   type AgentToolCallRecord,
   type ContentBlock,
+  assertReasoningEffortSupported,
   type SessionOptions,
 } from './agent-runner.ts';
 import { buildChildEnv } from './agent-env.ts';
@@ -28,7 +32,9 @@ import {
   isCopilotAuthFailure,
 } from './copilot-ui-mapper.ts';
 import type { UiEvent } from './ui-events.ts';
+import { V1TextCoalescer } from './v1-text-coalescer.ts';
 import { spawnableCommand } from './windows-shim.ts';
+import { armInactivityDeadline, inactivityTimeoutMessage, type InactivityDeadline } from './inactivity-deadline.ts';
 
 const DEFAULT_TIMEOUT_MS = 30 * 60_000;
 /** `initialize` / `session/new` / `session/load` are handshakes: bounded, unlike a prompt. */
@@ -45,7 +51,7 @@ const AUTO_END_DELAY_MS = 250;
 export interface CopilotAcpRunnerOptions {
   /** Override the binary; defaults to `copilot` on PATH (`CEZ_COPILOT_BIN`). */
   bin?: string;
-  /** Wall-clock timeout for a run (ms); per-spec `timeoutMs` still wins. */
+  /** Inactivity timeout for a run (ms); per-spec `timeoutMs` still wins. */
   timeoutMs?: number;
 }
 
@@ -82,6 +88,7 @@ export class CopilotAcpRunner implements AgentRunner {
   }
 
   startSession(spec: AgentRunSpec, onEvent?: (event: AgentEvent) => void, opts: SessionOptions = {}): AgentSession {
+    assertReasoningEffortSupported('copilot', spec.reasoningEffort);
     const session = new CopilotAcpSession(this.bin, this.backend, spec, spec.timeoutMs ?? this.timeoutMs, onEvent, opts);
     this.lastSession = session;
     return session;
@@ -106,8 +113,9 @@ export class CopilotAcpRunner implements AgentRunner {
  * Permission modes are out of scope for this phase (Q15), and a partial mapping would look like a
  * sandbox while behaving like `--allow-all-tools`, which is worse than the honest version.
  */
-export function buildCopilotArgs(spec: Pick<AgentRunSpec, 'model' | 'additionalDirectories'>): string[] {
-  const args = ['--acp', '--allow-all-tools', '--no-auto-update'];
+export function buildCopilotArgs(spec: Pick<AgentRunSpec, 'model' | 'additionalDirectories' | 'enforceReadOnly'>): string[] {
+  const grant = spec.enforceReadOnly ? ['--deny-tool', 'write', '--deny-tool', 'shell'] : ['--allow-all-tools'];
+  const args = ['--acp', ...grant, '--no-auto-update'];
   if (spec.model) args.push('--model', spec.model);
   // Copilot refuses to start on an `--add-dir` that does not exist (telemetry 3db0206b); Claude
   // tolerates one, so a missing runs dir or TMPDIR is skipped here rather than fatal.
@@ -167,10 +175,19 @@ class CopilotAcpSession implements AgentSession {
   /** `end()` closed stdin: a turn the CLI then drops on EOF was cezar's call, not a failure. */
   private endedByCezar = false;
   private timedOut = false;
+  private deadline: InactivityDeadline = armInactivityDeadline(0, () => {});
   private failed: string | null = null;
   private replayDone: (() => void) | null = null;
 
   private readonly textChunks: string[] = [];
+  /** Streamed message deltas buffered per item — v1 `text` is emitted once per completed
+   *  message (claude/codex parity), never per delta. run.ts joins v1 text events with `\n`,
+   *  so per-delta events split turn-end markers (`CE`+`Z`+`:D`+`ONE`) and an autonomous run
+   *  never saw its `CEZ:DONE`: it was nudged to the continue cap. Streaming display rides v2. */
+  private readonly textCoalescer = new V1TextCoalescer((text) => {
+    this.textChunks.push(text);
+    this.emit({ type: 'text', text });
+  });
   private readonly toolCalls: AgentToolCallRecord[] = [];
   private tokensUsed = 0;
   private readonly stderr: string[] = [];
@@ -190,12 +207,15 @@ class CopilotAcpSession implements AgentSession {
     this.child = nodeSpawn(file, argv, { cwd: spec.cwd, env: buildCopilotEnv(backend, spec.env) });
     this.pid = this.child.pid;
     this.hasExited = trackChildExit(this.child);
+    this.child.once('exit', () => {
+      this.isOpen = false;
+    });
     // EPIPE from a write racing the child's exit arrives as an async 'error' (acfb01e4).
     this.child.stdin.on('error', () => {});
     this.child.on('error', (error: NodeJS.ErrnoException) => {
       this.spawnError =
         error.code === 'ENOENT'
-          ? new Error(`\`${bin}\` not found on PATH — install GitHub Copilot CLI (npm i -g @github/copilot) and run \`copilot login\``)
+          ? new Error(`\`${bin}\` not found on PATH — install GitHub Copilot CLI (${installHintCommand('copilot')}) and run \`copilot login\``)
           : error;
     });
     this.child.stderr.setEncoding('utf8');
@@ -206,14 +226,10 @@ class CopilotAcpSession implements AgentSession {
       onUnparseable: (line) => this.emit({ type: 'note', message: `copilot: skipped unparseable ACP line: ${truncate(line, 200)}` }),
     });
 
-    if (this.limitMs > 0) {
-      const deadline = setTimeout(() => {
-        this.timedOut = true;
-        this.interrupt();
-      }, this.limitMs);
-      deadline.unref?.();
-      this.timers.push(deadline);
-    }
+    this.deadline = armInactivityDeadline(this.limitMs, () => {
+      this.timedOut = true;
+      this.interrupt();
+    });
     this.result = this.lifecycle();
   }
 
@@ -262,9 +278,12 @@ class CopilotAcpSession implements AgentSession {
 
     await reading;
     const exitCode = await exited;
+    this.deadline.clear();
     for (const timer of this.timers) clearTimeout(timer);
     if (this.autoEndTimer) clearTimeout(this.autoEndTimer);
     this.isOpen = false;
+    // Flush before any throw so partial prose still reaches the transcript.
+    this.textCoalescer.flush();
 
     if (this.spawnError) throw this.spawnError;
     if (this.turnInFlight) {
@@ -279,15 +298,14 @@ class CopilotAcpSession implements AgentSession {
       }
     }
     const summary = (): AgentRunResult => ({
-      text: this.textChunks.join('').trim(),
+      text: this.textChunks.join('\n').trim(),
       toolCalls: this.toolCalls,
       tokensUsed: this.tokensUsed,
       ...(this.acpSessionId ? { sessionId: this.acpSessionId } : {}),
     });
 
     if (this.timedOut) {
-      const minutes = Math.round((this.limitMs / 60_000) * 10) / 10;
-      this.emit({ type: 'error', message: `Copilot CLI timed out after ${minutes}m and was killed` });
+      this.emit({ type: 'error', message: inactivityTimeoutMessage('Copilot CLI', this.limitMs, this.deadline.expiredBy) });
       this.emit({ type: 'done' });
       return summary();
     }
@@ -406,6 +424,8 @@ class CopilotAcpSession implements AgentSession {
     if (!this.turnInFlight) return;
     this.turnInFlight = false;
     this.turnsCompleted += 1;
+    // A message that never saw item.completed must still reach run.ts before the boundary.
+    this.textCoalescer.flush();
     this.emit({ type: 'turn-end' });
     if (this.queue.length > 0) {
       this.pump();
@@ -420,6 +440,7 @@ class CopilotAcpSession implements AgentSession {
   // ---- wire → events --------------------------------------------------------------------
 
   private onFrame(dir: 'in' | 'out', frame: AcpMessage): void {
+    if (dir === 'in') this.deadline.touch();
     if (
       dir === 'in'
       && this.replayDone
@@ -447,10 +468,7 @@ class CopilotAcpSession implements AgentSession {
   private v1FromUi(event: UiEvent): void {
     switch (event.type) {
       case 'item.delta':
-        if (event.field === 'text') {
-          this.textChunks.push(event.delta);
-          this.emit({ type: 'text', text: event.delta });
-        }
+        if (event.field === 'text') this.textCoalescer.append(event.itemId, event.delta);
         return;
       case 'item.started':
         if (event.item.kind === 'tool') {
@@ -460,6 +478,10 @@ class CopilotAcpSession implements AgentSession {
         }
         return;
       case 'item.completed':
+        if (event.item.kind === 'message' && event.item.role === 'assistant') {
+          this.textCoalescer.complete(event.item.id, event.item.text, { drainOlder: true });
+          return;
+        }
         if (event.item.kind === 'tool') {
           const failed = event.item.status === 'failed' || event.item.status === 'declined';
           this.emit({
@@ -492,6 +514,7 @@ class CopilotAcpSession implements AgentSession {
       return { error: { code: -32601, message: `Method not found: ${String(request.method)}` } };
     }
     const options = Array.isArray(request.params.options) ? request.params.options.filter(isRecord) : [];
+    if (this.spec.enforceReadOnly) return { result: { outcome: readOnlyPermissionOutcome(options) } };
     const choice =
       options.find((o) => o.kind === 'allow_always') ?? options.find((o) => o.kind === 'allow_once') ?? options[0];
     const title =

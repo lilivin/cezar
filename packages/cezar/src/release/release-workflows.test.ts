@@ -39,12 +39,57 @@ describe('release workflows', () => {
     expect(checkout.with.ref).toBe('${{ github.ref_name }}');
   });
 
-  it('runs the backport job only for PRs that carry a backport label', () => {
+  it('backports from a scan in the repository context, so fork PRs are covered', () => {
     const wf = load('.github/workflows/backport.yml');
-    const condition = String(wf.jobs.backport.if);
-    expect(condition).toMatch(/contains\(join\(github\.event\.pull_request\.labels\.\*\.name/);
+    // A fork's PR event carries no secrets: merges (push) and the schedule must reach it instead.
+    expect(wf.on.push.branches).toEqual(['main']);
+    expect(wf.on.schedule).toHaveLength(1);
+    expect(wf.on.pull_request_target).toBeUndefined();
+    expect(String(wf.jobs.queue.if)).toMatch(/head\.repo\.full_name == github\.repository/);
+    expect(wf.concurrency['cancel-in-progress']).toBe(false);
+    // Only runs that scan share the group: a no-op run must not displace a waiting scan.
+    expect(String(wf.concurrency.group)).toMatch(/head\.repo\.full_name == github\.repository[\s\S]*'backport' \|\| format\('backport-noop-/);
+    // A fork has no release App: its scheduled and push runs must skip, not fail (#1628 for nightly).
+    expect(String(wf.jobs.queue.if)).toMatch(/^github\.repository == 'open-mercato\/cezar' &&/);
+    expect(String(wf.concurrency.group)).toMatch(/github\.repository == 'open-mercato\/cezar' &&[\s\S]*'backport' \|\|/);
     const action = steps(wf).find((s) => String(s.uses).startsWith('korthout/backport-action@'));
+    expect(action.with.source_pr_number).toBe('${{ matrix.pr }}');
+    expect(action.with.target_branches).toBe('${{ matrix.target }}');
     expect(String(action.with.copy_labels_pattern)).not.toMatch(/qa-approved/);
+  });
+
+  it('gates nightly publishing on green main CI rather than re-running the full suite serially', () => {
+    const wf = load('.github/workflows/nightly.yml');
+    const job = wf.jobs.nightly;
+    expect(wf.concurrency.group).toBe('nightly');
+    expect(wf.concurrency['cancel-in-progress']).toBe(false);
+    expect(job['timeout-minutes']).toBe(30);
+    expect(job.if).toBe("github.repository == 'open-mercato/cezar' && github.ref == 'refs/heads/main'");
+    expect(job.permissions).toEqual({
+      contents: 'read',
+      actions: 'read',
+      'id-token': 'write',
+    });
+    const jobSteps = job.steps as Array<Record<string, any>>;
+    const checkout = jobSteps.find((s) => String(s.uses).startsWith('actions/checkout@'));
+    // npm provenance attests the run's own commit; checking anything else out would lie.
+    expect(checkout?.with?.ref).toBeUndefined();
+    const gate = jobSteps.find((s) => s.id === 'ci');
+    expect(gate?.['continue-on-error']).toBeFalsy();
+    expect(String(gate?.run).trim()).toBe('node scripts/nightly-ci-gate.mjs');
+    // Must not re-run the full serial vitest suite that blew past the 30-minute job timeout.
+    expect(jobSteps.some((s) => typeof s.run === 'string' && /\bnpm test\b/.test(s.run))).toBe(false);
+    // Keeps build, packaged CLI E2E, and provenance-attested publish gated on the CI check.
+    const gatedCondition = "steps.decide.outputs.publish == 'true' && steps.ci.outputs.ok == 'true'";
+    for (const name of ['Install dependencies', 'Build application', 'Run packaged CLI E2E tests', 'Publish nightly']) {
+      const step = jobSteps.find((s) => s.name === name);
+      expect(step, `missing step: ${name}`).toBeDefined();
+      expect(step?.if).toBe(gatedCondition);
+    }
+    const summary = jobSteps.find((s) => s.name === 'Write workflow summary');
+    expect(summary?.if).toBe("always() && steps.decide.outputs.publish != ''");
+    expect(summary?.run).toContain('Nightly NOT published');
+    expect(summary?.run).toContain('nothing published');
   });
 });
 

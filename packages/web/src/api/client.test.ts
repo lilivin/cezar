@@ -12,6 +12,7 @@ import {
   deleteRun,
   deleteAutomation,
   finishRun,
+  getAgentSetup,
   getGithub,
   getGithubChecks,
   getGithubRefStatus,
@@ -40,6 +41,7 @@ import {
   putUiState,
   refreshSkills,
   removeTodo,
+  runArtifactRawUrl,
   runFileRawUrl,
   sendMessage,
   setProviderEnabled,
@@ -47,6 +49,10 @@ import {
   retryProviderAuth,
 } from './client'
 import { setApiBaseUrl, setApiScope } from '@open-mercato/cezar-api-client'
+import { connectionStatus, nativeConnectionStatus } from './connection-status'
+
+/** A message's idempotency key (telemetry 1a212342) — fixed here so the request shape is exact. */
+const KEY = '0190f5d6-1c2b-7a3d-8e4f-5a6b7c8d9e0f'
 
 /** The one seam under test: every call must go through `fetch` and nothing else. */
 const fetchMock = vi.fn<typeof fetch>()
@@ -138,6 +144,7 @@ describe('request shapes', () => {
       body: { authFailureId: 'incident-1' },
     },
     { name: 'getRunnerModels', call: () => getRunnerModels('codex'), path: '/api/v1/models?runner=codex', method: 'GET' },
+    { name: 'getRunnerModels(refresh)', call: () => getRunnerModels('codex', { refresh: true }), path: '/api/v1/models?runner=codex&refresh=1', method: 'GET' },
     { name: 'getRunnerModels(claude)', call: () => getRunnerModels('claude'), path: '/api/v1/models?runner=claude', method: 'GET' },
     { name: 'getRunnerModels(opencode)', call: () => getRunnerModels('opencode'), path: '/api/v1/models?runner=opencode', method: 'GET' },
     { name: 'getRunnerModels(cursor)', call: () => getRunnerModels('cursor'), path: '/api/v1/models?runner=cursor', method: 'GET' },
@@ -217,7 +224,7 @@ describe('request shapes', () => {
       method: 'POST',
       body: { task: 'do it', workflow: 'quick-task', variants: 2 },
     },
-    { name: 'cancelRun', call: () => cancelRun('run-1'), path: '/api/v1/runs/run-1/cancel', method: 'POST' },
+    { name: 'cancelRun', call: () => cancelRun('run-1'), path: '/api/v1/runs/run-1/cancel', method: 'POST', body: {} },
     {
       name: 'archiveRun (default)',
       call: () => archiveRun('run-1'),
@@ -274,12 +281,13 @@ describe('request shapes', () => {
       body: { prompt: 'Also add tests.' },
     },
     {
-      // #401: an Inbox card that picked a backend. No pick → the bodyless POST above, unchanged.
-      name: 'startTodo (runner + model override, #401)',
-      call: () => startTodo('todo/1', { runner: 'codex', model: 'gpt-5.1-codex' }),
+      // An Inbox card that picked every discovered Codex setting. No pick → the bodyless POST
+      // above, unchanged.
+      name: 'startTodo (runner + model + effort override)',
+      call: () => startTodo('todo/1', { runner: 'codex', model: 'gpt-5.1-codex', reasoningEffort: 'high' }),
       path: '/api/v1/todos/todo%2F1/start',
       method: 'POST',
-      body: { runner: 'codex', model: 'gpt-5.1-codex' },
+      body: { runner: 'codex', model: 'gpt-5.1-codex', reasoningEffort: 'high' },
     },
     {
       // Auto ('') and a single-backend host are filtered out by the caller, so a body that
@@ -305,24 +313,24 @@ describe('request shapes', () => {
     },
     {
       name: 'sendMessage',
-      call: () => sendMessage('run-1', { text: 'hi' }),
+      call: () => sendMessage('run-1', { text: 'hi', idempotencyKey: KEY }),
       path: '/api/v1/runs/run-1/messages',
       method: 'POST',
       // The server's schema defaults both, but an absent `images` and `[]` are the same
       // request — send the shape the endpoint documents rather than half of it.
-      body: { text: 'hi', images: [] },
+      body: { text: 'hi', images: [], idempotencyKey: KEY },
     },
     {
       name: 'sendMessage (images only)',
-      call: () => sendMessage('run-1', { images: [{ mediaType: 'image/png', data: 'AAA' }] }),
+      call: () => sendMessage('run-1', { images: [{ mediaType: 'image/png', data: 'AAA' }], idempotencyKey: KEY }),
       path: '/api/v1/runs/run-1/messages',
       method: 'POST',
-      body: { text: '', images: [{ mediaType: 'image/png', data: 'AAA' }] },
+      body: { text: '', images: [{ mediaType: 'image/png', data: 'AAA' }], idempotencyKey: KEY },
     },
   ]
 
   it.each(cases)('$name hits $method $path', async ({ call, path, method, body }) => {
-    reply(path.startsWith('/api/v1/providers/') ? VALID_PROVIDER_STATUS : { ok: true })
+    reply(path.startsWith('/api/v1/providers/') ? VALID_PROVIDER_STATUS : path.endsWith('/cancel') ? { cancelled: true } : { ok: true })
     await call()
 
     const sent = lastCall()
@@ -344,6 +352,13 @@ describe('request shapes', () => {
     // as every case above: unscoped means exactly the pre-multi-project path.
     expect(runFileRawUrl('run-1', 'shots/final.png')).toBe('/api/v1/runs/run-1/files?path=shots%2Ffinal.png&raw=1')
     expect(runFileRawUrl('run-1', 'a.png', 'abc123')).toBe('/api/v1/runs/run-1/files?path=a.png&raw=1&rev=abc123')
+  })
+
+  it('hands out the raw artifact URL, the name encoded as one segment', () => {
+    expect(runArtifactRawUrl('run-1', 'impact.html')).toBe('/api/v1/runs/run-1/artifacts/impact.html')
+    expect(runArtifactRawUrl('run-1', 'a b.html')).toBe('/api/v1/runs/run-1/artifacts/a%20b.html')
+    expect(runArtifactRawUrl('run-1', 'impact.html', 2)).toBe('/api/v1/runs/run-1/artifacts/impact.html?v=2')
+    expect(runArtifactRawUrl('run-1', 'shots/a b.png')).toBe('/api/v1/runs/run-1/artifacts/shots/a%20b.png')
   })
 
   it('forwards an abort signal to fetch', async () => {
@@ -388,7 +403,7 @@ describe('workspace branding logo client', () => {
       browseRoot: '~/source', projectsDir: '~/projects', skillsAutoUpdate: null,
       effectiveSkillsAutoUpdate: true,
       composerDefaults: { autonomous: null, worktree: null, inheritedAutonomous: 'source-dependent', inheritedWorktree: true },
-      resources: { maxParallel: 2, maxMonitoringSessions: 2, idleTimeoutMinutes: 15, monitoringWakeIntervalMinutes: 5, autoResumeOnUsageLimit: true, memoryLimitMb: null, worktreeRetentionDefault: 10 },
+      resources: { maxParallel: 2, maxMonitoringSessions: 2, idleTimeoutMinutes: 15, stallTimeoutMinutes: 10, monitoringWakeIntervalMinutes: 5, autoResumeOnUsageLimit: true, memoryLimitMb: null, maxActiveWorktrees: 6, maxHeavyRuns: 2, worktreeRetentionDefault: 10, worktreeIdleDaysDefault: 7, archivedTaskDeleteDaysDefault: 90, taskFinishDefault: 'stop', worktreeRemoveGraceHours: 24, runsKept: 300, automationRunsKept: 300, diskGuard: { minFreePercent: 10, minFreeGb: 5, maxWorktreesGb: 20 }, },
       agentDefaults: {},
     })
     const config = await getWorkspaceConfig()
@@ -411,7 +426,7 @@ describe('project scope (multi-project spec, step 3.1)', () => {
     await getRuns()
     expect(lastCall().path).toBe('/api/v1/p/proj-a/runs')
 
-    reply({ ok: true })
+    reply({ cancelled: true })
     await cancelRun('run-1')
     expect(lastCall().path).toBe('/api/v1/p/proj-a/runs/run-1/cancel')
 
@@ -422,6 +437,7 @@ describe('project scope (multi-project spec, step 3.1)', () => {
     // The non-send() site scopes the same way — the <img> URL it hands out must hit the
     // scoped route or another project's cockpit would render this project's bytes as a 404.
     expect(runFileRawUrl('run-1', 'x.png')).toBe('/api/v1/p/proj-a/runs/run-1/files?path=x.png&raw=1')
+    expect(runArtifactRawUrl('run-1', 'demo.html')).toBe('/api/v1/p/proj-a/runs/run-1/artifacts/demo.html')
   })
 
   it('keeps workspace-level routes unprefixed under a scope — health is single-mount', async () => {
@@ -451,7 +467,7 @@ describe('response parsing', () => {
       monitoringWakeIntervalMinutes: 5,
       autoResumeOnUsageLimit: true,
       memoryLimitMb: null,
-      worktreeRetentionDefault: 10,
+      maxActiveWorktrees: 6, maxHeavyRuns: 2, worktreeRetentionDefault: 10, worktreeIdleDaysDefault: 7, archivedTaskDeleteDaysDefault: 90, taskFinishDefault: 'stop', worktreeRemoveGraceHours: 24, runsKept: 300, automationRunsKept: 300, diskGuard: { minFreePercent: 10, minFreeGb: 5, maxWorktreesGb: 20 },
       ...resources,
     },
     agentDefaults: {},
@@ -618,6 +634,36 @@ describe('createRunPr survives a lost response', () => {
   })
 })
 
+/** telemetry 2e454012: the connection dropped after the headers, while the body was read. */
+describe('a body lost mid-read', () => {
+  const headersThenDrop = () => {
+    const res = new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    vi.spyOn(res, 'text').mockRejectedValue(new TypeError('Failed to fetch'))
+    return res
+  }
+
+  beforeEach(() => vi.useFakeTimers())
+  afterEach(() => vi.useRealTimers())
+
+  it('is the same ApiError(0) as a request that never answered, not a bare TypeError', async () => {
+    fetchMock.mockResolvedValue(headersThenDrop())
+    const error = await getHealth().catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(ApiError)
+    expect((error as ApiError).status).toBe(0)
+  })
+
+  it('a message whose answer was lost is re-posted under its key, and the server dedupes it', async () => {
+    fetchMock
+      .mockResolvedValueOnce(headersThenDrop())
+      .mockResolvedValueOnce(new Response(JSON.stringify({ delivered: true }), { status: 200, headers: { 'content-type': 'application/json' } }))
+    const result = sendMessage('run-1', { text: 'hi', idempotencyKey: KEY })
+    await vi.runAllTimersAsync()
+    await expect(result).resolves.toEqual({ delivered: true })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(lastCall().body).toEqual({ text: 'hi', images: [], idempotencyKey: KEY })
+  })
+})
+
 describe('errors', () => {
   function fail(status: number, body: string, contentType = 'application/json'): void {
     fetchMock.mockResolvedValue(
@@ -676,6 +722,14 @@ describe('errors', () => {
     // Says what we know; does not paste a page of HTML into a toast.
     expect((error as ApiError).message).toBe('500 Internal Server Error')
     expect((error as Error).name).toBe('ApiError')
+  })
+
+  it('explains a proxy 413 instead of printing the status line (#1735)', async () => {
+    fail(413, '<html>413 Request Entity Too Large</html>', 'text/html')
+    const error = (await getRuns().catch((e: unknown) => e)) as ApiError
+    expect(error.status).toBe(413)
+    expect(error.message).toContain('too large')
+    expect(error.message).toContain('client_max_body_size')
   })
 
   it('survives an empty error body', async () => {
@@ -798,5 +852,57 @@ describe('history responses are validated at the boundary (#827)', () => {
     const error = (await getRunHistory('nope').catch((e: unknown) => e)) as ApiError
     expect(error.status).toBe(404)
     expect(error.message).toBe('run not found')
+  })
+})
+
+describe("the CezarBot shell's 502", () => {
+  afterEach(() => nativeConnectionStatus.clear())
+
+  it('carries why the relay is down, and the next answer that gets through clears it', async () => {
+    fetchMock.mockResolvedValueOnce(new Response('', {
+      status: 502,
+      headers: { 'X-Cezar-Unreachable': 'peer-offline', 'X-Cezar-Computer': encodeURIComponent('Studio Mac') },
+    }))
+    await expect(getHealth()).rejects.toBeInstanceOf(ApiError)
+    expect(nativeConnectionStatus.current()).toEqual({ reason: 'peer-offline', computerName: 'Studio Mac' })
+    reply({ ok: true })
+    await getHealth()
+    expect(nativeConnectionStatus.current()).toBeUndefined()
+  })
+})
+
+describe('whether cezar still answers plain requests', () => {
+  afterEach(() => connectionStatus.requestSettled(false))
+
+  it("is cezar's own answer, not a gateway's 502/503/504 or no answer at all", async () => {
+    reply({ ok: true })
+    await getHealth()
+    expect(connectionStatus.answering()).toBe(true)
+    for (const status of [502, 503, 504]) {
+      connectionStatus.requestSettled(true)
+      fetchMock.mockResolvedValueOnce(new Response('', { status }))
+      await expect(getHealth()).rejects.toBeInstanceOf(ApiError)
+      expect(connectionStatus.answering()).toBe(false)
+    }
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ error: 'nope' }), { status: 404 }))
+    await expect(getHealth()).rejects.toBeInstanceOf(ApiError)
+    expect(connectionStatus.answering()).toBe(true)
+    fetchMock.mockRejectedValueOnce(new TypeError('Load failed'))
+    await expect(getHealth()).rejects.toBeInstanceOf(ApiError)
+    expect(connectionStatus.answering()).toBe(false)
+  })
+})
+
+describe('getAgentSetup (spec 2026-11-25-agent-cli-install-and-update)', () => {
+  const STATE = { available: true, reason: null, interactive: true, session: null, agents: [] }
+
+  it('asks for the newest releases only with x-cezar-latest: 1', async () => {
+    reply(STATE)
+    await getAgentSetup({ latest: true })
+    expect(lastCall().path).toContain('/api/v1/providers/setup')
+    expect(lastCall().headers.get('x-cezar-latest')).toBe('1')
+    reply(STATE)
+    await getAgentSetup()
+    expect(lastCall().headers.get('x-cezar-latest')).toBeNull()
   })
 })

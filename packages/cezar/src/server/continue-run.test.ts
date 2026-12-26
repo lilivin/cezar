@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { agentAccountsPath } from '../paths.ts';
 import type { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { resetLowDiskRetriesOnUserTurn } from '../runs/disk-guard.ts';
 import { RunStore } from '../runs/store.ts';
 import type { RunManager } from '../workflows/run.ts';
 import { apiRequest } from './loopback-request.testkit.ts';
@@ -13,6 +14,7 @@ import {
   ATTACHMENT_UPLOAD_MISSING,
   MAX_ATTACHMENTS_PER_MESSAGE,
   MAX_ATTACHMENTS_TOTAL_BASE64,
+  MANAGER_TURN_TOKEN_HEADER,
 } from '@open-mercato/cezar-contract';
 
 /**
@@ -31,9 +33,14 @@ describe('POST /api/v1/runs/:id/continue override', () => {
     images?: Array<{ type: string; source: { media_type: string; data: string } }>;
     runner?: string;
     model?: string;
+    reasoningEffort?: string;
     agentProfile?: string;
+    freshContext?: boolean;
+    userTurn?: boolean;
   };
   let captured: { id: string; opts: ContinueOpts } | undefined;
+  let calls: number;
+  let refuse: string | undefined;
   let home: string;
   const savedDryRun = process.env.CEZ_DRY_RUN;
   const savedHome = process.env.CEZ_HOME;
@@ -47,6 +54,8 @@ describe('POST /api/v1/runs/:id/continue override', () => {
     repoRoot = mkdtempSync(join(tmpdir(), 'cez-continue-'));
     store = RunStore.open(join(repoRoot, '.ai/cezar'));
     captured = undefined;
+    calls = 0;
+    refuse = undefined;
     runId = store.createRun({
       title: 't',
       workflow: 'quick-task',
@@ -55,7 +64,12 @@ describe('POST /api/v1/runs/:id/continue override', () => {
     }).id;
     const manager = {
       continueRun: (id: string, opts: ContinueOpts = {}) => {
+        calls += 1;
+        if (refuse) return { ok: false, error: refuse };
         captured = { id, opts };
+        // RunManager's own rule for the low-disk retry cap, applied to the run the route continued.
+        // These route tests only prove the flag is set; RunManager acting on it is in low-disk-retry.test.ts.
+        resetLowDiskRetriesOnUserTurn(store, id, opts.userTurn);
         return { ok: true };
       },
     } as unknown as RunManager;
@@ -69,6 +83,34 @@ describe('POST /api/v1/runs/:id/continue override', () => {
     else process.env.CEZ_DRY_RUN = savedDryRun;
     if (savedHome === undefined) delete process.env.CEZ_HOME;
     else process.env.CEZ_HOME = savedHome;
+  });
+
+  describe('low-disk retry cap (userTurn)', () => {
+    const continueWith = (headers: Record<string, string>) =>
+      apiRequest(app, `/api/v1/runs/${runId}/continue`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...headers },
+        body: JSON.stringify({ text: 'carry on' }),
+      });
+
+    it.each([
+      ['the manager turn token', { [MANAGER_TURN_TOKEN_HEADER]: 'turn-token' }],
+      ['the manager-agent header', { 'x-cezar-manager-agent': 'agent-token' }],
+    ])('a Continue with %s keeps lowDiskRetries', async (_name, headers) => {
+      store.updateRun(runId, { lowDiskRetries: 1 });
+      const res = await continueWith(headers);
+      expect(res.status).toBe(200);
+      expect(captured?.opts.userTurn).toBeUndefined();
+      expect(store.getRun(runId)?.lowDiskRetries).toBe(1);
+    });
+
+    it('a Continue without a manager header resets lowDiskRetries', async () => {
+      store.updateRun(runId, { lowDiskRetries: 1 });
+      const res = await continueWith({});
+      expect(res.status).toBe(200);
+      expect(captured?.opts.userTurn).toBe(true);
+      expect(store.getRun(runId)?.lowDiskRetries).toBeUndefined();
+    });
   });
 
   /** One stored Claude login beside the discovered account. */
@@ -100,6 +142,42 @@ describe('POST /api/v1/runs/:id/continue override', () => {
     expect(captured?.opts.model).toBe('gpt-5.1-codex');
   });
 
+  it('pins the account when the user picks only a runner, though the Continue already wrote it', async () => {
+    store.updateRun(runId, { runner: 'claude' });
+    const manager = {
+      continueRun: (id: string, opts: ContinueOpts = {}) => {
+        // As `startContinuation` does: the new runner lands on the record before the route answers.
+        if (opts.runner) store.updateRun(id, { runner: opts.runner as 'codex' });
+        return { ok: true };
+      },
+    } as unknown as RunManager;
+    app = createApp({ repoRoot, store, manager, version: '0.0.0-test' });
+    expect((await post({ text: 'carry on' })).status).toBe(200);
+    expect(store.getRun(runId)?.accountPinnedByUser).toBeUndefined();
+    expect((await post({ runner: 'codex' })).status).toBe(200);
+    expect(store.getRun(runId)?.accountPinnedByUser).toBe(true);
+  });
+
+  it('plumbs a reasoning effort override, including the explicit native-default reset', async () => {
+    expect((await post({ runner: 'codex', reasoningEffort: 'high' })).status).toBe(200);
+    expect(captured?.opts.reasoningEffort).toBe('high');
+
+    expect((await post({ reasoningEffort: '' })).status).toBe(200);
+    expect(captured?.opts.reasoningEffort).toBe('');
+  });
+
+  it('forwards freshContext only when it is set, and refuses a non-boolean', async () => {
+    expect((await post({ text: 'Re-review PR 7', freshContext: true })).status).toBe(200);
+    expect(captured?.opts).toMatchObject({ text: 'Re-review PR 7', freshContext: true });
+
+    expect((await post({ text: 'again', freshContext: false })).status).toBe(200);
+    expect(captured?.opts).not.toHaveProperty('freshContext');
+
+    const before = calls;
+    expect((await post({ freshContext: 'yes' })).status).toBe(400);
+    expect(calls).toBe(before);
+  });
+
   it('an empty POST omits both — the run keeps its current backend (backward compat)', async () => {
     const res = await post({});
     expect(res.status).toBe(200);
@@ -124,9 +202,39 @@ describe('POST /api/v1/runs/:id/continue override', () => {
     expect((await post({ runner: 'codex', model: 'gpt-5.6-codex' })).status).toBe(409);
     expect(captured).toBeUndefined();
 
+    expect((await post({ runner: 'codex', reasoningEffort: 'high' })).status).toBe(409);
+    expect(captured).toBeUndefined();
+
     expect((await post({ runner: 'codex' })).status).toBe(200);
     expect(captured?.opts.runner).toBe('codex');
     expect(captured?.opts.model).toBeUndefined();
+  });
+
+  /** A Continue taken behind the run's teardown (continueOnDrop) adds no step yet, so the
+   *  cockpit's re-post of a Continue that got no answer is told apart only by its key. */
+  it('continues a re-posted Continue once — a repeated idempotency key answers its first response', async () => {
+    const idempotencyKey = '0190f5d6-1c2b-7a3d-8e4f-5a6b7c8d9e20';
+    const [first, retry] = await Promise.all([post({ text: 'once', idempotencyKey }), post({ text: 'once', idempotencyKey })]);
+    expect(await first.json()).toEqual({ continued: true });
+    expect(retry.status).toBe(200);
+    expect(await retry.json()).toEqual({ continued: true });
+    expect(calls).toBe(1);
+    expect((await post({ text: 'other', idempotencyKey: '0190f5d6-1c2b-7a3d-8e4f-5a6b7c8d9e21' })).status).toBe(200);
+    expect(calls).toBe(2);
+  });
+
+  it('a refused Continue key is judged afresh on retry', async () => {
+    const idempotencyKey = '0190f5d6-1c2b-7a3d-8e4f-5a6b7c8d9e22';
+    refuse = 'run is still active';
+    expect((await post({ idempotencyKey })).status).toBe(409);
+    refuse = undefined;
+    expect(await (await post({ idempotencyKey })).json()).toEqual({ continued: true });
+    expect(calls).toBe(2);
+  });
+
+  it('rejects an idempotency key that is not a uuid', async () => {
+    expect((await post({ idempotencyKey: 'nope' })).status).toBe(400);
+    expect(calls).toBe(0);
   });
 
   /** The follow-up composer is a full composer, so a screenshot pasted into it has to reach the
@@ -160,6 +268,16 @@ describe('POST /api/v1/runs/:id/continue override', () => {
     return ((await res.json()) as { uploadId: string }).uploadId;
   };
 
+  it('answers 400 with a precise message for an empty upload (telemetry c3274be9)', async () => {
+    const res = await apiRequest(app, '/api/v1/workspace/uploads', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mediaType: 'text/plain', data: '', name: 'empty.txt' }),
+    });
+    expect(res.status).toBe(400);
+    expect(JSON.stringify(await res.json())).toContain('attachment is empty');
+  });
+
   it('resolves staged uploads, past the inline size budget', async () => {
     // Five of these inline would exceed the budget; each alone is a valid attachment.
     const big = 'A'.repeat(MAX_ATTACHMENTS_TOTAL_BASE64 / 5 + 4);
@@ -180,6 +298,14 @@ describe('POST /api/v1/runs/:id/continue override', () => {
     expect(res.status).toBe(400);
     expect(((await res.json()) as { error: string }).error).toBe(ATTACHMENT_IMAGES_TOO_LARGE);
     expect(captured).toBeUndefined();
+  });
+
+  /** #1735: an over-limit body used to answer a bare "Payload Too Large" the cockpit could not explain. */
+  it('answers an over-limit body with a JSON 413 naming the limit', async () => {
+    const res = await post({ text: 'x', pad: 'A'.repeat(33 * 1024 * 1024) });
+    expect(res.status).toBe(413);
+    expect(res.headers.get('content-type')).toContain('application/json');
+    expect(((await res.json()) as { error: string }).error).toContain('32 MiB');
   });
 
   it('refuses a reference to an upload that is gone, with the wording the composer matches', async () => {
@@ -209,7 +335,7 @@ describe('POST /api/v1/runs/:id/continue override', () => {
   });
 
   it('rejects an unknown runner with a 400 and never reaches the manager', async () => {
-    const res = await post({ runner: 'gemini' });
+    const res = await post({ runner: 'no-such-runner' });
     expect(res.status).toBe(400);
     expect(captured).toBeUndefined();
   });

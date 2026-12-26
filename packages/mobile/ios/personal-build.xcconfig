@@ -1,0 +1,10 @@
+// The Personal configuration: the owner's own free Apple personal team, no push (spec
+// 2026-12-25-phone-reply-from-notification § 1b). Debug otherwise. Your team and bundle prefix come from
+// Personal.xcconfig beside this file, which is never committed: copy Personal.xcconfig.example.
+#include "debug.xcconfig"
+
+// Placeholders, so CI builds the configuration unsigned without a Personal.xcconfig.
+DEVELOPMENT_TEAM =
+CEZ_BUNDLE_PREFIX = com.example.cezar
+
+#include? "Personal.xcconfig"

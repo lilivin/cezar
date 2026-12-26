@@ -1,9 +1,11 @@
+import { capabilitiesSchema } from '@open-mercato/cezar-contract';
 import { describe, expect, it } from 'vitest';
 import {
   agentAccountsEnabled,
   isLoopbackHost,
   isLoopbackHostHeader,
   normalizeHostname,
+  designPicker,
   resolveCapabilities,
 } from './capabilities.ts';
 
@@ -71,6 +73,17 @@ const NOT_LOOPBACK = [
   '[::ffff:127.00.0.1]',
   '[::ffff:127.0.0.01]',
 ];
+
+/** Depends on the machine's notifier; pinned by its own test below. */
+const MANAGER_NOTIFY = expect.any(Boolean);
+
+describe('managerSystemNotifications', () => {
+  it('never fires from a hosted cockpit, a dry run, or with managers off', () => {
+    expect(resolveCapabilities({ CEZ_REMOTE: '1' }, '0.0.0.0').managerSystemNotifications).toBe(false);
+    expect(resolveCapabilities({ CEZ_DRY_RUN: '1' }).managerSystemNotifications).toBe(false);
+    expect(resolveCapabilities({ CEZ_MANAGERS: '0' }).managerSystemNotifications).toBe(false);
+  });
+});
 
 describe('normalizeHostname', () => {
   it.each([
@@ -207,6 +220,18 @@ describe('resolveCapabilities — designMode (spec 2026-10-09-design-mode)', () 
   it('is off on a hosted cockpit, even with CEZ_DESIGN_MODE=1 — a loopback mirror reaches nobody', () => {
     expect(resolveCapabilities({ CEZ_REMOTE: '1', CEZ_DESIGN_MODE: '1' }, undefined).designMode).toBe(false);
     expect(resolveCapabilities({ CEZ_DESIGN_MODE: '1' }, '0.0.0.0').designMode).toBe(false);
+    expect(resolveCapabilities({ CEZ_REMOTE: '1' }, undefined)).not.toHaveProperty('designPicker');
+  });
+
+  it('names the picker: mirror locally, host only for CEZ_REMOTE=1 + CEZ_DESIGN_MODE=hosted (spec 2026-11-28)', () => {
+    expect(designPicker({}, undefined)).toBe('mirror');
+    expect(designPicker({ CEZ_DESIGN_MODE: 'hosted' }, undefined)).toBe('mirror');
+    expect(designPicker({ CEZ_REMOTE: '1', CEZ_DESIGN_MODE: 'hosted' }, undefined)).toBe('host');
+    expect(designPicker({ CEZ_DESIGN_MODE: 'hosted' }, '0.0.0.0')).toBeNull();
+    expect(designPicker({ CEZ_REMOTE: '1', CEZ_DESIGN_MODE: '0' }, undefined)).toBeNull();
+    const hosted = resolveCapabilities({ CEZ_REMOTE: '1', CEZ_DESIGN_MODE: 'hosted' }, undefined);
+    expect(hosted.designMode).toBe(true);
+    expect(hosted.designPicker).toBe('host');
   });
 });
 
@@ -232,8 +257,11 @@ describe('resolveCapabilities — followups (#471)', () => {
       terminal: false,
       designMode: false,
       followups: true,
+      projectWorkspace: true,
+      phonePairing: true,
       singleProject: false,
-      automations: true,
+      automations: true, managers: true, managerSystemNotifications: MANAGER_NOTIFY,
+      webhooks: false,
       dispatch: true,
       tokenMetrics: true,
       tokenUsageMetrics: true,
@@ -286,8 +314,10 @@ describe('resolveCapabilities — automations (spec 2026-09-14, default-on)', ()
   // imply another, or a default cockpit would silently get the inbox too.
   it('does not turn on any other opt-in capability', () => {
     expect(resolveCapabilities({})).toMatchObject({
-      automations: true,
+      automations: true, managers: true, managerSystemNotifications: MANAGER_NOTIFY,
       followups: false,
+      projectWorkspace: true,
+      phonePairing: true,
       singleProject: false,
       dispatch: true,
     });
@@ -317,8 +347,10 @@ describe('resolveCapabilities — dispatch (spec 2026-09-10-dispatch)', () => {
   it('does not turn on any other opt-in capability', () => {
     expect(resolveCapabilities({})).toMatchObject({
       dispatch: true,
-      automations: true,
+      automations: true, managers: true, managerSystemNotifications: MANAGER_NOTIFY,
       followups: false,
+      projectWorkspace: true,
+      phonePairing: true,
       singleProject: false,
     });
   });
@@ -363,5 +395,50 @@ describe('resolveCapabilities — usage presentation', () => {
       tokenUsageMetrics: true,
       costMetrics: true,
     });
+  });
+});
+
+describe('resolveCapabilities — lifecycle webhooks', () => {
+  it.each([undefined, '', '0', 'true', 'yes'])('is off unless explicitly opted in (%s)', value => {
+    expect(resolveCapabilities({ CEZ_WEBHOOKS: value, CEZ_WORKFLOW_WEBHOOKS: '1' }).webhooks).toBe(false);
+  });
+  it('enables lifecycle delivery independently of workflow graph webhooks', () => {
+    expect(resolveCapabilities({ CEZ_WEBHOOKS: '1', CEZ_WORKFLOW_WEBHOOKS: '0' }).webhooks).toBe(true);
+  });
+});
+
+describe('resolveCapabilities — trial mode', () => {
+  it('omits trial by default and sets trial: true only for CEZ_TRIAL=1', () => {
+    const off = resolveCapabilities({});
+    expect(off).not.toHaveProperty('trial');
+    expect(capabilitiesSchema.strict().parse(off)).toEqual(off);
+
+    const on = resolveCapabilities({ CEZ_TRIAL: '1' });
+    expect(on.trial).toBe(true);
+    expect(capabilitiesSchema.strict().parse(on)).toEqual(on);
+  });
+});
+
+describe('webhook platform availability', () => {
+  it.each(['linux', 'darwin', 'win32', 'freebsd'])('reports platform support independently of opt-in on %s', platform => {
+    const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { value: platform });
+    try {
+      const supported = ['linux', 'darwin', 'win32'].includes(platform);
+      for (const flag of [undefined, '0', 'true', '1']) {
+        const capabilities = resolveCapabilities({ CEZ_WEBHOOKS: flag });
+        expect(capabilitiesSchema.strict().parse(capabilities)).toEqual(capabilities);
+        expect(capabilities.webhooks).toBe(supported && flag === '1');
+        expect(capabilities).toEqual({
+          localHandoff: true, terminal: true, designMode: true, designPicker: 'mirror',
+          followups: false, projectWorkspace: true, phonePairing: true, singleProject: false,
+          automations: true, managers: true, managerSystemNotifications: MANAGER_NOTIFY,
+          dispatch: true, tokenMetrics: true, tokenUsageMetrics: true, costMetrics: true,
+          webhooks: supported && flag === '1',
+          ...(supported ? {} : { webhooksUnavailableReason: 'unsupported_platform' }),
+        });
+        if (supported) expect(capabilities).not.toHaveProperty('webhooksUnavailableReason');
+      }
+    } finally { Object.defineProperty(process, 'platform', original); }
   });
 });
