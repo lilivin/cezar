@@ -1,0 +1,10 @@
+// Copy to Personal.xcconfig (git ignores it) and fill in your own values; see packages/mobile/README.md,
+// "Personal free build".
+//
+// Your team id: Xcode → Settings → Accounts → your Apple ID → the "(Personal Team)" row, or the
+// "Team ID" Xcode shows under Signing & Capabilities once you pick that team.
+DEVELOPMENT_TEAM = ABCDE12345
+
+// Any reverse-DNS prefix you own or make up, not com.openmercato.*: the app becomes this id, and its
+// extensions and watch app ids under it (.NotificationService, .watchkitapp, .watchkitapp.waiting).
+CEZ_BUNDLE_PREFIX = com.yourname.cezar

@@ -33,6 +33,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         }
         self.receiver = receiver
         UNUserNotificationCenter.current().delegate = receiver
+        // Spec 2026-12-25-phone-reply-from-notification § 1b: polling (Personal build only) and the watch app.
+        ShellServices.inboxRefresh.register()
+        PhoneWatchLink.shared.start(bridge: ShellServices.watchBridge)
         // Without an aps-environment entitlement this fails, and push stays off: Stage 1 still works.
         ApnsTokenSource.shared.onTokenChanged = {
             DispatchQueue.global(qos: .utility).async { ShellServices.push.onNewToken(ShellServices.connector.list()) }
@@ -51,6 +54,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
 
     func applicationDidBecomeActive(_ application: UIApplication) {
         ShellServices.notifier.refresh()
+        ShellServices.inboxRefresh.foreground()
         DispatchQueue.global(qos: .utility).async {
             ShellServices.notifier.refreshBadge()
             ShellServices.badges.resumed()

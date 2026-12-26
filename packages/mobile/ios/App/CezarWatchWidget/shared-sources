@@ -1,0 +1,4 @@
+# The App sources the watch complication also compiles, relative to ios/App/App: the waiting count it reads.
+# scripts/sync-xcode-sources.mjs adds each to the CezarWatchWidget target, beside the Swift files in this directory.
+Shell/KeychainGroup.swift
+Shell/Watch/WatchCountStore.swift
