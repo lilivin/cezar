@@ -261,7 +261,7 @@ import {
 } from '@open-mercato/cezar-contract';
 import { dispatchInputSchema, dispatchReportSchema, taskNotifyInputSchema } from '@open-mercato/cezar-contract';
 import { childrenOf, dispatchCredentialRefusal } from '../dispatch/engine.ts';
-import { phoneDeviceParamSchema, phonePairingParamSchema, renamePhoneInputSchema, setComputerNameInputSchema, setPhonePushGrantInputSchema, setRelayAccountInputSchema, setRelayAddressInputSchema, setRelayKeepAwakeInputSchema, testRelayAddressInputSchema, type PhonePairingEvent, type PhoneLatestResponse, type PhonePushState, type PhoneSignalEvent, type RelayAccountError } from '@open-mercato/cezar-contract';
+import { phoneDeviceParamSchema, phonePairingParamSchema, renamePhoneInputSchema, setComputerNameInputSchema, setPhonePushGrantInputSchema, setRelayAccountInputSchema, setRelayAddressInputSchema, setRelayKeepAwakeInputSchema, testRelayAddressInputSchema, type PhonePairingEvent, type PhoneInboxResponse, type PhoneLatestResponse, type PhonePushState, type PhoneSignalEvent, type RelayAccountError } from '@open-mercato/cezar-contract';
 import { detectEnvironment, invalidateGithubProbe } from '../core/backend-detect.ts';
 import { LatestVersions } from '../core/agent-cli-versions.ts';
 import { resolveCursorAgentBin } from '../core/cursor-bin.ts';
@@ -549,7 +549,7 @@ import { readUiState, uiStatePath } from '../ui-state.ts';
 import { agentHomePaths, cezarHomeDir, expandTilde, isAbsolutePath, workspaceConfigPath } from '../paths.ts';
 import { renameWithRetry } from '../fs-rename.ts';
 import { narrowForRelay, inRelayScope, outsideRelayScope, relayApprovalCurrent, relayDeviceId } from '../relay/scope.ts';
-import { phoneLatestItems } from '../push/phone-latest.ts';
+import { phoneInboxItems, phoneLatestItems } from '../push/phone-latest.ts';
 import { watchTaskSignals } from '../push/task-signals.ts';
 import { PairingStartError, RelayAccountActionError, RelayAddressError, RelayService, pushBlocked } from '../relay/service.ts';
 import { agentAccountsEnabled, isLocalOrigin, isLoopbackHostHeader, normalizeHostname, resolveCapabilities } from './capabilities.ts';
@@ -12501,6 +12501,24 @@ export function createAppParts(deps: ServerDeps) {
         return { workspace: source.name, dataDir: source.dataDir, run: (runId) => store.getRun(runId) };
       });
       const response: PhoneLatestResponse = { items };
+      return c.json(response);
+    })
+    // Everything waiting on the user now, for a phone that polls instead of getting pushes (spec
+    // 2026-12-25-phone-reply-from-notification § 1b: the free personal build).
+    .get('/workspace/phone/inbox', async (c) => {
+      const deviceId = relayDeviceId();
+      if (!deviceId) return c.json(PHONE_PUSH_REFUSED, 403);
+      const gate = phonePairing.phoneInboxGate(deviceId);
+      if (gate === 'off') return c.json(PUSH_OFF, 409);
+      if (!gate) return c.json(PHONE_NOT_FOUND, 404);
+      const sources = await workspaceProjectSources();
+      const items = phoneInboxItems(sources.filter((source) => source.available).map((source) => ({
+        id: source.id,
+        workspace: source.name,
+        dataDir: source.dataDir ?? join(source.root, '.ai/cezar'),
+        runs: source.runs,
+      })));
+      const response: PhoneInboxResponse = { items };
       return c.json(response);
     })
     .delete('/workspace/phone/push', (c) => {

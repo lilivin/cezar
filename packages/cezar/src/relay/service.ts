@@ -242,6 +242,12 @@ export class RelayService {
     return this.latest.list(deviceId, this.now());
   }
 
+  /** Whether the calling phone may read its inbox (spec § 1b): gated like `phoneLatest`. */
+  phoneInboxGate(deviceId: string): 'ok' | 'off' | null {
+    if (pushBlocked(this.env)) return 'off';
+    return this.devices.get(deviceId) ? 'ok' : null;
+  }
+
   /** Some phone could hear a count push: a grant, an app that understands `count`, and push not blocked.
    *  With none, a changed list has nobody to tell, so cezar does not recount it (spec § Relay change). */
   wantsCounts(): boolean {

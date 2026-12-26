@@ -119,6 +119,12 @@ export const phoneLatestItemSchema = z.object({
 export type PhoneLatestItem = z.infer<typeof phoneLatestItemSchema>;
 export const phoneLatestResponseSchema = z.object({ items: z.array(phoneLatestItemSchema).max(5) });
 export type PhoneLatestResponse = z.infer<typeof phoneLatestResponseSchema>;
+/**
+ * `GET /workspace/phone/inbox`: every top-level run waiting on the user now, newest first, with no time
+ * window, for a phone that polls instead of receiving pushes (spec 2026-12-25-phone-reply-from-notification § 1b).
+ */
+export const phoneInboxResponseSchema = z.object({ items: z.array(phoneLatestItemSchema).max(20) });
+export type PhoneInboxResponse = z.infer<typeof phoneInboxResponseSchema>;
 
 export type SetPhonePushGrantInput = z.infer<typeof setPhonePushGrantInputSchema>;
 
