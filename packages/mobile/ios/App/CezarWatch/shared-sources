@@ -5,5 +5,6 @@ Shell/KeychainGroup.swift
 Shell/Reply/InboxShown.swift
 Shell/Watch/WatchCountStore.swift
 Shell/Watch/WatchDrafts.swift
+Shell/Watch/WatchIgnored.swift
 Shell/Watch/WatchMessage.swift
 Shell/Watch/WatchText.swift

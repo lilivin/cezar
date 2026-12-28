@@ -1,4 +1,5 @@
 import Foundation
+import UserNotifications
 import WatchConnectivity
 import WidgetKit
 
@@ -26,6 +27,8 @@ final class WatchStore: NSObject, ObservableObject, WCSessionDelegate {
     struct Opened: Equatable, Hashable {
         let itemId: String
         let reply: Bool
+        /// Opened from a notification's Read: speak the summary at once.
+        var read = false
     }
 
     private let directory: URL = {
@@ -36,6 +39,9 @@ final class WatchStore: NSObject, ObservableObject, WCSessionDelegate {
     }()
     private lazy var drafts = WatchDrafts(directory: directory)
     private lazy var shown = InboxShown(directory: directory, name: "watch-shown.json")
+    private lazy var ignored = WatchIgnored(directory: directory)
+    /// The last inbox as the iPhone sent it, ignored items included, so Ignore can drop one without a refresh.
+    private var received: [WatchMessage.Item] = []
     private let count = WatchCountStore()
     /// Refreshes asked for before the session was active.
     private var waiting: [(Bool, (() -> Void)?)] = []
@@ -97,7 +103,10 @@ final class WatchStore: NSObject, ObservableObject, WCSessionDelegate {
         let reply = WatchMessage.Reply(cezarId: item.cezarId, projectId: item.projectId, runId: item.runId, text: trimmed,
                                        idempotencyKey: UUID().uuidString.lowercased())
         deliver(reply) { outcome in
-            if outcome == .sent || outcome == .gone { self.items.removeAll { $0.id == item.id } }
+            if outcome == .sent || outcome == .gone {
+                self.received.removeAll { $0.id == item.id }
+                self.show(self.received)
+            }
             done(outcome)
         }
     }
@@ -106,8 +115,23 @@ final class WatchStore: NSObject, ObservableObject, WCSessionDelegate {
         drafts.draft(cezarId: item.cezarId, projectId: item.projectId, runId: item.runId)?.text
     }
 
-    func open(itemId: String, reply: Bool) {
-        opened = Opened(itemId: itemId, reply: reply)
+    func open(itemId: String, reply: Bool, read: Bool = false) {
+        opened = Opened(itemId: itemId, reply: reply, read: read)
+    }
+
+    /// Hides one item here until its task waits on the user again (a new transition is a new id). Main thread.
+    func ignore(itemId: String) {
+        ignored.ignore(itemId)
+        show(received)
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers:
+            received.filter { $0.id == itemId }.map { WatchMessage.notificationId(cezarId: $0.cezarId, itemId: $0.id) })
+    }
+
+    private func show(_ all: [WatchMessage.Item]) {
+        let visible = Set(ignored.visible(all.map(\.id)))
+        items = all.filter { visible.contains($0.id) }
+        count.write(items.count)
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     private func deliver(_ reply: WatchMessage.Reply, done: @escaping (WatchMessage.Outcome) -> Void) {
@@ -150,10 +174,9 @@ final class WatchStore: NSObject, ObservableObject, WCSessionDelegate {
         switch answer {
         case .inbox(let items)?:
             let fresh = Set(shown.take(key: "watch", ids: items.map(\.id)))
-            self.items = items
-            count.write(items.count)
-            WidgetCenter.shared.reloadAllTimelines()
-            if notify { WatchAppDelegate.post(items.filter { fresh.contains($0.id) }) }
+            received = items
+            show(items)
+            if notify { WatchAppDelegate.post(self.items.filter { fresh.contains($0.id) }) }
         case .refused(let reason)?:
             phone = .refused(reason)
         case .reply?, nil:

@@ -43,7 +43,7 @@ struct InboxView: View {
             .navigationTitle("Cezar")
             .navigationDestination(for: WatchStore.Opened.self) { opened in
                 if let item = store.items.first(where: { $0.id == opened.itemId }) {
-                    ItemView(item: item, startWithReply: opened.reply)
+                    ItemView(item: item, startWithReply: opened.reply, startReading: opened.read)
                 } else {
                     Text("This task no longer waits on you")
                         .foregroundStyle(.secondary)

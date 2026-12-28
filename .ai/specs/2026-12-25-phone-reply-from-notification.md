@@ -243,3 +243,18 @@ team cannot get.
 - Pushover's watch app shows the alert, but it cannot reply. Reading aloud and replying happen in
   CezarWatch, which reads the inbox fresh when opened. The personal build's own polled notifications
   then duplicate Pushover's, so the owner may switch the app's notifications off in iOS Settings.
+
+## Stage 1d: Read, Reply and Ignore on the watch (2026-12-28)
+
+- The watch notification category `cezar.watch.item` has three actions:
+  - **Read** opens the item and speaks the summary at once.
+  - **Reply** opens dictation.
+  - **Ignore** is destructive and runs in the background.
+
+  The item screen has the same three.
+- Ignore is local to the watch (`Shell/Watch/WatchIgnored.swift`). It hides that item id, which carries
+  the transition time, so the task returns when it waits on the user again. It also removes the
+  delivered notification and updates the count. Nothing reaches cezar: the task stays as it is in the
+  cockpit.
+- A Pushover alert cannot carry these actions, and a tap on it cannot open CezarWatch. After a Pushover
+  buzz, the complication or the app opens the inbox fresh.

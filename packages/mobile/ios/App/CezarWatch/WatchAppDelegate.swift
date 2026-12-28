@@ -9,12 +9,17 @@ final class WatchAppDelegate: NSObject, WKApplicationDelegate, UNUserNotificatio
     static let refreshInterval: TimeInterval = 20 * 60
     static let category = "cezar.watch.item"
     static let replyAction = "cezar.watch.reply"
+    static let readAction = "cezar.watch.read"
+    static let ignoreAction = "cezar.watch.ignore"
 
     func applicationDidFinishLaunching() {
         let center = UNUserNotificationCenter.current()
         center.delegate = self
+        // Read and Reply open the app (speech and dictation need it); Ignore works without opening it.
+        let read = UNNotificationAction(identifier: Self.readAction, title: "Read", options: [.foreground])
         let reply = UNNotificationAction(identifier: Self.replyAction, title: "Reply", options: [.foreground])
-        center.setNotificationCategories([UNNotificationCategory(identifier: Self.category, actions: [reply], intentIdentifiers: [], options: [])])
+        let ignore = UNNotificationAction(identifier: Self.ignoreAction, title: "Ignore", options: [.destructive])
+        center.setNotificationCategories([UNNotificationCategory(identifier: Self.category, actions: [read, reply, ignore], intentIdentifiers: [], options: [])])
         center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
         WatchStore.shared.activate()
         Self.scheduleRefresh()
@@ -68,13 +73,19 @@ final class WatchAppDelegate: NSObject, WKApplicationDelegate, UNUserNotificatio
         completionHandler([.banner, .sound])
     }
 
-    /// A tap or Reply opens that item; Reply goes straight to dictation.
+    /// A tap opens that item; Read opens it speaking, Reply goes straight to dictation, Ignore hides it.
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
         let itemId = response.notification.request.content.userInfo["item"] as? String
-        let reply = response.actionIdentifier == Self.replyAction
+        let action = response.actionIdentifier
         DispatchQueue.main.async {
-            if let itemId { WatchStore.shared.open(itemId: itemId, reply: reply) }
+            if let itemId {
+                if action == Self.ignoreAction {
+                    WatchStore.shared.ignore(itemId: itemId)
+                } else {
+                    WatchStore.shared.open(itemId: itemId, reply: action == Self.replyAction, read: action == Self.readAction)
+                }
+            }
             completionHandler()
         }
     }

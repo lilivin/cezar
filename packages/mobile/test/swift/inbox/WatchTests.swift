@@ -108,3 +108,17 @@ func watchTextTest() {
     expect(WatchCountStore.decode(WatchCountStore.encode(-3)) == 0, "never negative")
     expect(WatchCountStore.decode(Data("x".utf8)) == nil, "junk")
 }
+
+func watchIgnoredTest() {
+    let directory = temporaryDirectory()
+    let ignored = WatchIgnored(directory: directory)
+    expect(ignored.visible(["a", "b", "c"]) == ["a", "b", "c"], "nothing ignored at first")
+    ignored.ignore("b")
+    expect(ignored.contains("b") && !ignored.contains("a"), "ignores one id")
+    expect(ignored.visible(["a", "b", "c"]) == ["a", "c"], "hidden, order kept")
+    expect(WatchIgnored(directory: directory).visible(["b", "b2"]) == ["b2"], "survives a restart; a new transition shows")
+    ignored.ignore("b")
+    for index in 0..<WatchIgnored.limit { ignored.ignore("x\(index)") }
+    expect(!ignored.contains("b"), "the oldest falls away past the limit")
+    expect(ignored.contains("x\(WatchIgnored.limit - 1)"), "the newest stays")
+}

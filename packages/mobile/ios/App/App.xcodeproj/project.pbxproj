@@ -179,6 +179,8 @@
 		C2754DF3E10CD9A8F06503C7 /* WaitingWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5F77ABF3114FE3B5D7D8226 /* WaitingWidget.swift */; };
 		92635BB6DA9005B8C58B04E6 /* KeychainGroup.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8E7AF8D8A45DC917D2EFEFE /* KeychainGroup.swift */; };
 		6270EA385AB7675433B8414B /* WatchCountStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 95A82C5A008186D2CA28E23F /* WatchCountStore.swift */; };
+		DC49238DC96997719AF4E6EC /* WatchIgnored.swift in Sources */ = {isa = PBXBuildFile; fileRef = C89D4E001C69F86BF22711A6 /* WatchIgnored.swift */; };
+		FF62E989B1ABB3C37ED62BCE /* WatchIgnored.swift in Sources */ = {isa = PBXBuildFile; fileRef = C89D4E001C69F86BF22711A6 /* WatchIgnored.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -392,6 +394,7 @@
 		9B221ECC5FC084C89EBD22AD /* WatchAppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchAppDelegate.swift; sourceTree = "<group>"; };
 		E28FB1E3D30B087987056760 /* WatchStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchStore.swift; sourceTree = "<group>"; };
 		F5F77ABF3114FE3B5D7D8226 /* WaitingWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaitingWidget.swift; sourceTree = "<group>"; };
+		C89D4E001C69F86BF22711A6 /* WatchIgnored.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WatchIgnored.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -699,6 +702,7 @@
 				9CEF9583F9174AFB6F01AEE9 /* WatchDrafts.swift */,
 				B0B191EF0E6E7572C2690E8C /* WatchMessage.swift */,
 				36DF36684D7CD1CC59552972 /* WatchText.swift */,
+				C89D4E001C69F86BF22711A6 /* WatchIgnored.swift */,
 			);
 			path = Watch;
 			sourceTree = "<group>";
@@ -996,6 +1000,7 @@
 				B51B2F9EDD8C66E88C432EB1 /* WatchMessage.swift in Sources */,
 				6B286515EE7234530C6534F9 /* WatchText.swift in Sources */,
 				DE2C01F47782DAA906016832 /* PhoneWatchLink.swift in Sources */,
+				DC49238DC96997719AF4E6EC /* WatchIgnored.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1050,6 +1055,7 @@
 				85C5790179F15B4B9327EDB0 /* WatchDrafts.swift in Sources */,
 				5B123E311AF7810A8032DB6A /* WatchMessage.swift in Sources */,
 				EEBE5BD501860DBE72C1CDA6 /* WatchText.swift in Sources */,
+				FF62E989B1ABB3C37ED62BCE /* WatchIgnored.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

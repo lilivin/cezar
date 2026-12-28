@@ -1,9 +1,13 @@
 import SwiftUI
 
-/// One waiting task: its summary, Read aloud, and Reply (spec 2026-12-25-phone-reply-from-notification § 1b).
+/// One waiting task: its summary, Read aloud, Reply and Ignore (spec 2026-12-25-phone-reply-from-notification §§ 1b, 1d).
 struct ItemView: View {
     let item: WatchMessage.Item
     let startWithReply: Bool
+    var startReading = false
+
+    @EnvironmentObject private var store: WatchStore
+    @Environment(\.dismiss) private var dismiss
 
     @StateObject private var speaker = Speaker()
     @State private var replying = false
@@ -28,11 +32,20 @@ struct ItemView: View {
                 } label: {
                     Label("Reply", systemImage: "mic.fill")
                 }
+                Button(role: .destructive) {
+                    speaker.stop()
+                    store.ignore(itemId: item.id)
+                    dismiss()
+                } label: {
+                    Label("Ignore", systemImage: "xmark")
+                }
             }
         }
         .navigationTitle(item.workspace)
         .navigationDestination(isPresented: $replying) { ReplyView(item: item) }
-        .onAppear { if startWithReply { replying = true } }
+        .onAppear {
+            if startWithReply { replying = true } else if startReading { speaker.speak(WatchText.spoken(item)) }
+        }
         .onDisappear { speaker.stop() }
     }
 }
