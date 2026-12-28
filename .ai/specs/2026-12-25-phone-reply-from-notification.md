@@ -226,3 +226,20 @@ it can without push. Everything above stays as it is for the official app.
   on low battery or for an app opened rarely.
 - Opening the app or the watch app always refreshes at once.
 - The free account also caps sideloaded apps at 3 per device and new App IDs at 10 per week.
+
+## Stage 1c: instant alerts through Pushover (decided 2026-12-28)
+
+The owner keeps the free personal build and buys Pushover (5 USD, one-off) for the instant buzz the free
+team cannot get.
+
+- `packages/cezar/src/push/pushover.ts` posts one alert per task transition, from the same watcher as
+  § 1, with the `phoneLatestItem` text: the title `<workspace> · <title>` and the message `<kind label>: <summary>`.
+- It is opt-in through `CEZ_PUSHOVER_TOKEN` and `CEZ_PUSHOVER_USER`, both 30-character keys. The text
+  goes to Pushover's servers, which is the trade the owner accepted.
+- `CEZ_PUSHOVER_LINK`, an `https:` cockpit origin such as the owner's Tailscale URL, adds a tap to
+  `/p/<projectId>/tasks/<runId>`. `CEZ_PUSHOVER_DEVICE` targets one device.
+- Brakes: one alert per item id, at most 30 an hour, a 4xx refusal stops it until restart, and a
+  transient failure warns once. It never runs under `CEZ_PUSH=0` or `CEZ_DRY_RUN=1`.
+- Pushover's watch app shows the alert, but it cannot reply. Reading aloud and replying happen in
+  CezarWatch, which reads the inbox fresh when opened. The personal build's own polled notifications
+  then duplicate Pushover's, so the owner may switch the app's notifications off in iOS Settings.

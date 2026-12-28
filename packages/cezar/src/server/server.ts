@@ -549,7 +549,8 @@ import { readUiState, uiStatePath } from '../ui-state.ts';
 import { agentHomePaths, cezarHomeDir, expandTilde, isAbsolutePath, workspaceConfigPath } from '../paths.ts';
 import { renameWithRetry } from '../fs-rename.ts';
 import { narrowForRelay, inRelayScope, outsideRelayScope, relayApprovalCurrent, relayDeviceId } from '../relay/scope.ts';
-import { phoneInboxItems, phoneLatestItems } from '../push/phone-latest.ts';
+import { phoneInboxItems, phoneLatestItems, type PhoneTaskSignal } from '../push/phone-latest.ts';
+import { PushoverSink, pushoverConfig } from '../push/pushover.ts';
 import { watchTaskSignals } from '../push/task-signals.ts';
 import { PairingStartError, RelayAccountActionError, RelayAddressError, RelayService, pushBlocked } from '../relay/service.ts';
 import { agentAccountsEnabled, isLocalOrigin, isLoopbackHostHeader, normalizeHostname, resolveCapabilities } from './capabilities.ts';
@@ -10907,11 +10908,30 @@ export function createAppParts(deps: ServerDeps) {
   // A top-level task settling for review, failing or waiting on the user signals the phones (spec
   // 2026-12-25-phone-reply-from-notification § 1). Attached per store, so a boot replay raises nothing.
   const taskSignalStores = new Set<RunStore>();
+  // Optional instant alerts through Pushover (spec § 1c), off unless both keys are set.
+  const pushoverSetup = pushoverConfig(process.env);
+  if (pushoverSetup.problem) console.warn(`cezar: ${pushoverSetup.problem}`);
+  const pushover = pushoverSetup.config ? new PushoverSink({ config: pushoverSetup.config, warn: (line) => console.warn(line) }) : undefined;
+  const alertPushover = async (signal: PhoneTaskSignal) => {
+    if (!pushover) return;
+    const source = (await workspaceProjectSources()).find((candidate) => candidate.id === signal.projectId);
+    const store = source ? builtContext(signal.projectId)?.store : undefined;
+    if (!source || !store) return;
+    const [item] = phoneLatestItems([signal], () => ({ workspace: source.name, dataDir: source.dataDir, run: (runId) => store.getRun(runId) }));
+    if (item) await pushover.notify(item);
+  };
   const watchPhoneTaskSignals = (projectId: () => string | Promise<string>, store: RunStore) => {
     if (taskSignalStores.has(store)) return;
     taskSignalStores.add(store);
     // Subscribed whether or not anyone disposes: `onDispose?.(watch())` would skip the call itself.
-    const stop = watchTaskSignals({ projectId, store, signal: (signal) => phonePairing.signalTask(signal) });
+    const stop = watchTaskSignals({
+      projectId,
+      store,
+      signal: (signal) => {
+        phonePairing.signalTask(signal);
+        void alertPushover(signal).catch(() => undefined);
+      },
+    });
     deps.onDispose?.(stop);
   };
   watchPhoneTaskSignals(() => resolveBootProject(), bootContext.store);
