@@ -1,0 +1,34 @@
+---
+title: "Connect a project to Linear"
+description: "Browse Linear issues without leaving Cezar."
+related:
+  links:
+    - guides/common-questions
+    - architecture/operations
+sources:
+  - label: "Implementation"
+    path: packages/web/src/routes/settings/tracker-section.tsx
+    line: 84
+    commit: 0355f9c9e46373c342dcb8a4d466df48e3f90d3e
+  - label: "Shared connections"
+    path: packages/web/src/routes/settings/tracker-section.tsx
+    line: 239
+    commit: 862dbce70ebe4f6b45e7a44a392ab812937c2f8c
+  - label: "Specification"
+    path: .ai/specs/2026-11-18-shared-tracker-connections.md
+    line: 1
+    commit: 862dbce70ebe4f6b45e7a44a392ab812937c2f8c
+---
+Save an API key for the repository, then select a Linear project or team. Only that scope appears in the issue view. Other Cezar projects do not inherit the credentials unless you save them with **Visible only for this project** unchecked and pick them under **Use a shared connection** in the other project.
+
+## Where to find it
+
+Settings → project → Issue tracker
+
+## How to use it
+
+1. Choose Configure Linear credentials and save the API key.
+2. Open Browse Linear.
+3. Find and select a project or team, then click Connect.
+
+> **Good to know**: Changing credentials requires selecting the scope again. Removing the local connection does not revoke the token at the provider.

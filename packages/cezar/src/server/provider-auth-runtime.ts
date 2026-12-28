@@ -5,11 +5,20 @@ import {
   type ProviderId,
   type ProviderStatus,
 } from '../core/provider-auth.ts';
-import type { RunEvent, RunStore } from '../runs/store.ts';
+import type { RunEvent, RunRecord, RunStore } from '../runs/store.ts';
+import { emitAccountWorked } from '../core/account-reconnected.ts';
 import { DEFAULT_AGENT_ACCOUNT_ID } from '@open-mercato/cezar-contract';
 import { recordedProfileFor } from './recorded-profile.ts';
 
 const AUTH_ERROR_EVENT_TYPES = new Set(['error', 'session.error', 'note']);
+
+/** The login a run's step ran on; `profileId` absent for the default one. */
+function loginOf(run: RunRecord, stepId: unknown): { provider: ProviderId; profileId?: string } {
+  const step = typeof stepId === 'string' ? run.steps.find(({ id }) => id === stepId) : undefined;
+  const provider: ProviderId = step?.backend ?? run.runner ?? 'claude';
+  const recorded = step?.profileId ?? recordedProfileFor(run, provider);
+  return { provider, ...(recorded && recorded !== DEFAULT_AGENT_ACCOUNT_ID ? { profileId: recorded } : {}) };
+}
 
 /**
  * Watch a run store for the vendor errors that mean "your credentials were rejected", latch the
@@ -26,22 +35,38 @@ export function watchProviderRuntimeAuthFailures(
   store: RunStore,
   providerAuth: ProviderAuthService,
   onProviderStatus: (status: ProviderStatus) => void,
+  dedupe = new Set<string>(),
 ): () => void {
+  const pending = new Set<string>();
+  const transcriptKey = (runId: string, provider: ProviderId, authFailureId: string): string =>
+    JSON.stringify([store.getDataDir(), runId, provider, authFailureId]);
+  const clearTranscript = (runId: string): void => {
+    for (const key of dedupe) {
+      try {
+        const [dataDir, keyRunId] = JSON.parse(key) as [string, string];
+        if (dataDir === store.getDataDir() && keyRunId === runId) dedupe.delete(key);
+      } catch {
+        // The set is private to this module; malformed keys are not expected.
+      }
+    }
+  };
   const onEvent = ({ runId, event }: { runId: string; event: RunEvent }): void => {
+    if (event.type === 'turn.completed' && event.stopReason === 'end_turn') {
+      const worked = store.getRun(runId);
+      if (!worked) return;
+      const { provider, profileId } = loginOf(worked, event.stepId);
+      emitAccountWorked({ provider, profileId: profileId ?? DEFAULT_AGENT_ACCOUNT_ID });
+      return;
+    }
     if (!AUTH_ERROR_EVENT_TYPES.has(event.type)) return;
     const message = event.message;
     if (typeof message !== 'string' || !isRuntimeProviderAuthFailure(message)) return;
 
     const run = store.getRun(runId);
     if (!run) return;
-    const step = typeof event.stepId === 'string'
-      ? run.steps.find(({ id }) => id === event.stepId)
-      : undefined;
-    const provider: ProviderId = step?.backend ?? run.runner ?? 'claude';
     // The account the rejected session ran on: a named one is latched on its own, never on the
     // default login (telemetry 9e4a95db).
-    const recorded = step?.profileId ?? recordedProfileFor(run, provider);
-    const profileId = recorded && recorded !== DEFAULT_AGENT_ACCOUNT_ID ? recorded : undefined;
+    const { provider, profileId } = loginOf(run, event.stepId);
     // A dead stored login is one the CLI's own status still calls connected, so it must not be
     // self-checked away — that is how 9e4a95db came back after #1511.
     const options = { definitive: isDefinitiveProviderAuthFailure(message) };
@@ -52,18 +77,25 @@ export function watchProviderRuntimeAuthFailures(
     // `provider-status` rows fold into the default login's card, so an account incident stays off it.
     if (report.transitioned && !profileId) onProviderStatus(report.status);
 
-    const duplicate = store.readEvents(runId).some((candidate) =>
-      candidate.type === 'provider-auth-required'
-      && candidate.provider === provider
-      && candidate.authFailureId === report.status.authFailureId);
-    if (!duplicate) {
-      store.appendEvent(runId, {
-        type: 'provider-auth-required',
-        provider,
-        authFailureId: report.status.authFailureId,
-        ...(profileId ? { profileId } : {}),
-        ...(event.stepId ? { stepId: event.stepId } : {}),
-      });
+    // Production incident ids are fresh UUIDs after a restart. The cache intentionally starts
+    // cold and does not seed itself from disk; a restarted service cannot normally collide with an
+    // older persisted marker. The observer cache is retained across RunStore reopening in-process.
+    const key = transcriptKey(runId, provider, report.status.authFailureId);
+    if (!dedupe.has(key) && !pending.has(key)) {
+      pending.add(key);
+      try {
+        store.appendEvent(runId, {
+          type: 'provider-auth-required',
+          provider,
+          authFailureId: report.status.authFailureId,
+          ...(profileId ? { profileId } : {}),
+          ...(event.stepId ? { stepId: event.stepId } : {}),
+        });
+        dedupe.add(key);
+      } finally {
+        // A failed append must not permanently suppress a later retry.
+        pending.delete(key);
+      }
     }
     // An account's incident lifts on its next connected probe (`reportProfileAuthFailure`).
     if (profileId) return;
@@ -82,7 +114,12 @@ export function watchProviderRuntimeAuthFailures(
   };
 
   store.on('event', onEvent);
-  return () => store.off('event', onEvent);
+  const onDeleted = (runId: string): void => clearTranscript(runId);
+  store.on('deleted', onDeleted);
+  return () => {
+    store.off('event', onEvent);
+    store.off('deleted', onDeleted);
+  };
 }
 
 /**
@@ -93,6 +130,7 @@ export function watchProviderRuntimeAuthFailures(
  */
 export class ProviderRuntimeAuthObserver {
   private readonly watched = new WeakSet<RunStore>();
+  private readonly dedupe = new Set<string>();
 
   constructor(
     private readonly providerAuth: ProviderAuthService,
@@ -102,7 +140,7 @@ export class ProviderRuntimeAuthObserver {
   watch(store: RunStore): void {
     if (this.watched.has(store)) return;
     this.watched.add(store);
-    watchProviderRuntimeAuthFailures(store, this.providerAuth, this.onProviderStatus);
+    watchProviderRuntimeAuthFailures(store, this.providerAuth, this.onProviderStatus, this.dedupe);
   }
 }
 

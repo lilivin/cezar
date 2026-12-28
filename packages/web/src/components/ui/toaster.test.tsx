@@ -1,7 +1,9 @@
 import { act, cleanup, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { Toaster, onDangerToast, resetToasts, toast } from './toaster'
+import { fireEvent } from '@testing-library/react'
+
+import { Toaster, UNREACHABLE_TOAST, onDangerToast, resetToasts, toast } from './toaster'
 
 beforeEach(() => {
   vi.useFakeTimers()
@@ -14,6 +16,28 @@ afterEach(() => {
 })
 
 describe('Toaster', () => {
+  // Telemetry 2e454012: a body read that fails after the headers rejects with the browser's raw
+  // `TypeError: Failed to fetch`, which every `toast(error.message)` call site showed verbatim.
+  it.each(['Failed to fetch', 'Load failed', 'network error', 'NetworkError when attempting to fetch resource.'])(
+    'turns the raw transport failure %j into the cannot-reach message',
+    (raw) => {
+      const seen: string[] = []
+      const off = onDangerToast((message) => seen.push(message))
+      render(<Toaster />)
+      act(() => toast(raw, { tone: 'danger' }))
+
+      expect(screen.getByRole('status').textContent).toBe(UNREACHABLE_TOAST)
+      expect(seen).toEqual([UNREACHABLE_TOAST])
+      off()
+    },
+  )
+
+  it('leaves a message that merely mentions fetching alone', () => {
+    render(<Toaster />)
+    act(() => toast('Failed to fetch the PR list: 502', { tone: 'danger' }))
+    expect(screen.getByRole('status').textContent).toBe('Failed to fetch the PR list: 502')
+  })
+
   it('renders nothing while the queue is empty', () => {
     render(<Toaster />)
     expect(document.querySelector('[data-slot="toaster"]')).toBeNull()
@@ -185,3 +209,32 @@ describe('onDangerToast', () => {
     off()
   })
 })
+
+describe('an undo toast (spec 2026-11-23-needs-you-triage)', () => {
+  it('pauses while hovered, says so, and its Undo runs once and closes it', () => {
+    const held: boolean[] = []
+    const onClick = vi.fn()
+    render(<Toaster />)
+    act(() => { toast('Dismissed “Q”', { durationMs: 1000, action: { label: 'Undo', onClick }, onHold: (on) => held.push(on) }) })
+    const node = screen.getByRole('status')
+    fireEvent.pointerEnter(node)
+    act(() => { vi.advanceTimersByTime(5000) })
+    expect(node.getAttribute('data-state')).toBe('open')
+    fireEvent.pointerLeave(node)
+    expect(held).toEqual([true, false])
+    act(() => { vi.advanceTimersByTime(999) })
+    expect(screen.getByRole('status').getAttribute('data-state')).toBe('open')
+    fireEvent.click(screen.getByRole('button', { name: 'Undo' }))
+    expect(onClick).toHaveBeenCalledTimes(1)
+    expect(screen.getByRole('status').getAttribute('data-state')).toBe('closed')
+  })
+
+  it('a toast without onHold keeps its plain clock', () => {
+    render(<Toaster />)
+    act(() => { toast('Saved', { durationMs: 1000 }) })
+    fireEvent.pointerEnter(screen.getByRole('status'))
+    act(() => { vi.advanceTimersByTime(1000) })
+    expect(screen.getByRole('status').getAttribute('data-state')).toBe('closed')
+  })
+})
+

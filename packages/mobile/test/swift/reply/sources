@@ -1,0 +1,7 @@
+# The reply-from-notification classes, with the shell, relay, lock and switcher classes they read.
+ios/App/App/Shell/*.swift
+ios/App/App/Shell/Relay/*.swift
+ios/App/App/Shell/Reply/*.swift
+ios/App/App/Shell/Switcher/*.swift
+ios/App/App/Shell/Lock/LockPolicy.swift
+ios/App/App/Shell/Watch/WatchMessage.swift

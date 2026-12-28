@@ -1,0 +1,29 @@
+# The App sources the Notification Service Extension also compiles, relative to ios/App/App. Foundation,
+# Security, CryptoKit and Network only: no UIKit, no web view (spec 2026-12-25-phone-reply-from-notification).
+# scripts/sync-xcode-sources.mjs adds each to the extension target; scripts/typecheck-ios.sh typechecks them with it.
+Shell/KeychainGroup.swift
+Shell/RelayFields.swift
+Shell/Switcher/DeviceBook.swift
+Shell/Switcher/DeviceBookKeychain.swift
+Shell/Reply/PhoneLatest.swift
+Shell/Reply/ReplyLink.swift
+Shell/Relay/Bytes.swift
+Shell/Relay/DeviceKeyStore.swift
+Shell/Relay/DeviceKeys.swift
+Shell/Relay/FramePacer.swift
+Shell/Relay/NetworkChange.swift
+Shell/Relay/NoiseCipher.swift
+Shell/Relay/NoiseHandshake.swift
+Shell/Relay/RelayCrypto.swift
+Shell/Relay/RelayIds.swift
+Shell/Relay/RelayLink.swift
+Shell/Relay/RelayStatus.swift
+Shell/Relay/RelaySupport.swift
+Shell/Relay/RelayTarget.swift
+Shell/Relay/SocketTransport.swift
+Shell/Relay/TunnelFrame.swift
+Shell/Relay/TunnelHttp.swift
+Shell/Relay/TunnelRecord.swift
+Shell/Relay/TunnelSession.swift
+Shell/Relay/TunnelStream.swift
+Shell/Relay/URLSessionTransport.swift

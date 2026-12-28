@@ -1,0 +1,34 @@
+---
+title: "Continue a session in Cezar or a terminal"
+description: "Return to an earlier agent session and send another instruction."
+related:
+  links:
+    - architecture/run-lifecycle
+sources:
+  - label: "Implementation"
+    path: packages/web/src/routes/task-thread/use-run-actions.ts
+    line: 139
+    commit: 0355f9c9e46373c342dcb8a4d466df48e3f90d3e
+  - label: "Specification"
+    path: .ai/specs/003-handoff-cli.md
+    commit: 0355f9c9e46373c342dcb8a4d466df48e3f90d3e
+---
+Cezar saves the information needed to resume supported sessions. You can also open a session directly in the CLI.
+
+## Where to find it
+
+Task → Continue
+
+## How to use it
+
+1. Open an existing task.
+2. Choose Continue to add a message.
+3. Use terminal handoff if you want to work directly in the CLI.
+
+## After the pull request merged
+
+When the task's pull request was merged since its last turn, Continue starts the new turn on a fresh branch from the newest base branch, named after the old one with a `-followup` suffix. The agent is told about the switch. The old branch stays as it was, and the earlier pull request stays in the task's history. The next pull request the task opens is a new one from the new branch. Commits made on the old branch after the merge are carried over; merge commits among them are not replayed, and the agent is told so.
+
+The switch happens only between turns, never under a running one. When tracked files have uncommitted changes, or the carried commits conflict with the base, Continue stops and says why instead of switching. Untracked files stay in the worktree. A task whose pull request is still open, or was closed without merging, keeps its branch.
+
+> **Good to know**: Opening a local terminal depends on the machine's capabilities and the agent's session support.

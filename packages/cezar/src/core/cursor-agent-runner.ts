@@ -9,7 +9,9 @@
  * `UiEvent`s alongside (same pattern as claude/codex/opencode).
  */
 
-import { spawn as nodeSpawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { spawn as nodeSpawn } from './process-launch.ts';
+import type { ChildProcessWithoutNullStreams } from 'node:child_process';
+import { installHintCommand } from './agent-install.ts';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -24,7 +26,7 @@ import type {
   ContentBlock,
   SessionOptions,
 } from './agent-runner.ts';
-import { isSignalTerminationExit, prependSystemPrompt } from './agent-runner.ts';
+import { assertReasoningEffortSupported, isSignalTerminationExit, prependSystemPrompt } from './agent-runner.ts';
 import { buildChildEnv } from './agent-env.ts';
 import { disclaimActive, disclaimedCommand, readHead, resolveProgram, type DisclaimOptions } from './disclaim-spawn.ts';
 import { readNdjson } from './ndjson.ts';
@@ -35,6 +37,7 @@ import {
   mapCursorStreamEvent,
   type CursorUiMapping,
 } from './cursor-ui-mapper.ts';
+import { armInactivityDeadline, inactivityTimeoutMessage } from './inactivity-deadline.ts';
 
 /** The exact hand-off line of Cursor's bash launcher (`~/.local/share/cursor-agent/versions/<v>/cursor-agent`). */
 const CURSOR_LAUNCHER_EXEC = 'exec -a "$0" "$NODE_BIN" --use-system-ca "$SCRIPT_DIR/index.js" "$@"';
@@ -89,12 +92,14 @@ export type BuildCursorArgsInput = {
   userPrompt: string;
   systemPrompt?: string;
   model?: string;
+  enforceReadOnly?: boolean;
 };
 
 /** CLI argv for headless write mode (prompt is the final positional). */
 export function buildCursorArgs(input: BuildCursorArgsInput): string[] {
   const prompt = prependSystemPrompt(input.systemPrompt, input.userPrompt);
-  const args = ['-p', '--force', '--trust', '--output-format', 'stream-json'];
+  // `--force` is what lets it run anything, so ask mode goes without it.
+  const args = ['-p', ...(input.enforceReadOnly ? ['--mode', 'ask'] : ['--force']), '--trust', '--output-format', 'stream-json'];
   if (input.model?.trim()) {
     args.push('--model', input.model.trim());
   }
@@ -127,7 +132,7 @@ function wrapSpawnError(err: unknown, bin: string): Error {
   const code = (err as NodeJS.ErrnoException | undefined)?.code;
   if (code === 'ENOENT') {
     return new Error(
-      `\`${bin}\` not found on PATH — install the Cursor CLI (curl https://cursor.com/install -fsS | bash) and run \`agent login\` (or set CEZ_CURSOR_AGENT_BIN)`,
+      `\`${bin}\` not found on PATH — install the Cursor CLI (${installHintCommand('cursor')}) and run \`agent login\` (or set CEZ_CURSOR_AGENT_BIN)`,
     );
   }
   return err instanceof Error ? err : new Error(String(err));
@@ -168,10 +173,12 @@ export class CursorAgentRunner implements AgentRunner {
     onEvent?: (event: AgentEvent) => void,
     opts: SessionOptions = {},
   ): AgentSession {
+    assertReasoningEffortSupported('cursor', spec.reasoningEffort);
     const args = buildCursorArgs({
       userPrompt: spec.userPrompt,
       systemPrompt: spec.systemPrompt,
       model: spec.model,
+      ...(spec.enforceReadOnly ? { enforceReadOnly: true } : {}),
     });
 
     let child: ChildProcessWithoutNullStreams;
@@ -201,6 +208,9 @@ export class CursorAgentRunner implements AgentRunner {
     let sessionId = spec.sessionId;
     let tokensUsed = 0;
     let open = true;
+    child.once('exit', () => {
+      open = false;
+    });
     let terminatedByCezar = false;
     let timedOut = false;
     // A `result` frame with `is_error: true` can still exit 0 — the stream is the source of
@@ -232,33 +242,32 @@ export class CursorAgentRunner implements AgentRunner {
       onEvent?.(event);
     };
 
-    const limitMs = spec.timeoutMs ?? this.timeoutMs;
-    let deadline: NodeJS.Timeout | undefined;
+    // Interactive sessions pass 0 because they wait for the user between turns. Print mode never
+    // does: the process IS one turn, so silence means stuck, and 0 left a hung turn running forever.
+    const limitMs = spec.timeoutMs !== undefined && spec.timeoutMs > 0 ? spec.timeoutMs : this.timeoutMs;
     let killTimer: NodeJS.Timeout | undefined;
-    if (limitMs > 0) {
-      deadline = setTimeout(() => {
-        timedOut = true;
-        terminatedByCezar = true;
+    const deadline = armInactivityDeadline(limitMs, () => {
+      timedOut = true;
+      terminatedByCezar = true;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        /* ignore */
+      }
+      killTimer = setTimeout(() => {
         try {
-          child.kill('SIGTERM');
+          child.kill('SIGKILL');
         } catch {
           /* ignore */
         }
-        killTimer = setTimeout(() => {
-          try {
-            child.kill('SIGKILL');
-          } catch {
-            /* ignore */
-          }
-        }, CURSOR_KILL_GRACE_MS);
-        killTimer.unref?.();
-      }, limitMs);
-      deadline.unref?.();
-    }
+      }, CURSOR_KILL_GRACE_MS);
+      killTimer.unref?.();
+    });
 
     const result = (async (): Promise<AgentRunResult> => {
       try {
         for await (const line of readNdjson(child.stdout)) {
+          deadline.touch();
           let parsed: unknown;
           try {
             parsed = JSON.parse(line);
@@ -273,7 +282,7 @@ export class CursorAgentRunner implements AgentRunner {
           /* premature close — fall through to exit handling */
         }
       } finally {
-        if (deadline) clearTimeout(deadline);
+        deadline.clear();
         if (killTimer) clearTimeout(killTimer);
         open = false;
       }
@@ -284,8 +293,7 @@ export class CursorAgentRunner implements AgentRunner {
       if (spawnFailed) throw spawnFailed;
 
       if (timedOut) {
-        const mins = Math.round((limitMs / 60_000) * 10) / 10;
-        onEvent?.({ type: 'error', message: `cursor agent timed out after ${mins}m and was killed` });
+        onEvent?.({ type: 'error', message: inactivityTimeoutMessage('cursor agent', limitMs, deadline.expiredBy) });
         onEvent?.({ type: 'done' });
         return { text, toolCalls, tokensUsed, sessionId };
       }
@@ -332,6 +340,7 @@ export class CursorAgentRunner implements AgentRunner {
     const session: AgentSession = {
       result,
       pid: child.pid,
+      acceptsMessages: false,
       sendMessage(_content: ContentBlock[]): boolean {
         onEvent?.({
           type: 'note',
